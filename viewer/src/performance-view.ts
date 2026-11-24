@@ -24,7 +24,7 @@ export function mountPerformancePanel(container: HTMLElement) {
   profiler.start();
   document.addEventListener("visibilitychange", visibility);
   let visible = false;
-  const observer = new IntersectionObserver(entries => { visible = entries[0].isIntersecting; });
+  const observer = new IntersectionObserver(entries => { visible = entries[entries.length - 1].isIntersecting; });
   observer.observe(container);
   let layouts: ReturnType<TimeSeriesGraph["measure"]>[] = [];
   return {

@@ -1,92 +1,102 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SoftwareClock } from "../src/clock";
-const ns = (ms: number) => BigInt(Math.round(ms*1e6));
+import { Client } from "../src/wasm-client";
+import { BROWSER_CLOCK_PRECISION_NS } from "../src/clock";
+
 const origin = 9_007_199_254_740_993n;
-function probe(clock: SoftwareClock, at: number, drift: number, phaseMs=0, forward=1, backward=1) {
-  const actual=(ms:number)=>origin+ns(ms*(1+drift)+phaseMs);
-  const t1=clock.capture(at), t2=actual(at+forward), t3=t2, t4=clock.capture(at+forward+backward);
-  clock.observe(t1,t2,t3,t4,at+forward+backward);
-  return Number(clock.capture(at+forward+backward)-actual(at+forward+backward))/1e6;
+const ns = (ms: number) => BigInt(Math.round(ms * 1e6));
+
+class ProbePeer {
+  readonly peer: Client;
+  constructor(precision = BROWSER_CLOCK_PRECISION_NS, startup = 4) {
+    this.peer = new Client(precision, startup);
+    this.peer.command("Start");
+    const offer = this.peer.prepare(0n)!;
+    this.peer.submitted(offer.token, true);
+    this.peer.receive(2, Uint8Array.of(2, 1, 0), 0n);
+    this.peer.receive(2, new Uint8Array([3, ...new Uint8Array(12)]), 0n);
+    this.peer.poll();
+  }
+  exchange(t1: bigint, t2: bigint, t3: bigint, t4: bigint) {
+    this.peer.command("Probe");
+    const probe = this.peer.prepare(t1)!;
+    this.peer.submitted(probe.token, true);
+    const reply = new Uint8Array(21), view = new DataView(reply.buffer);
+    reply[0] = 11;
+    reply.set(probe.bytes.subarray(1), 1);
+    view.setBigUint64(5, t2, true); view.setBigUint64(13, t3, true);
+    this.peer.receive(1, reply, t4);
+    const result = this.peer.poll().find(e => "Clock" in e);
+    assert.ok(result && "Clock" in result);
+    return result.Clock;
+  }
+  probe(at: number, drift = 0, phase = 0, forward = 1, back = 1) {
+    const t2 = origin + ns((at + forward) * (1 + drift) + phase);
+    return this.exchange(ns(at), t2, t2, ns(at + forward + back));
+  }
+  estimate(at: number) { return this.peer.clockEstimate(ns(at))!; }
 }
-test("clock aligns with a low-delay observation while preserving integer origin precision",()=>{
-  const c=new SoftwareClock();
-  for(let i=0;i<4;i++) probe(c,i*250,0,0, i===1?30:1,1);
-  assert.equal(c.aligned,true);assert.equal(c.offset,origin);
+
+test("four probes preserve the minimum-delay mapping above the JS integer precision limit", () => {
+  const c = new ProbePeer();
+  for (let i=0;i<4;i++) c.probe(i*250,0,0,i===1?30:1,1);
+  assert.equal(c.estimate(1000).offset_ns, origin);
+  c.peer.free();
 });
-test("250 ms clock probes learn positive/negative rates and retain phase/rate through response loss",()=>{
-  for(const drift of [-0.0002,0.0002]){
-    const c=new SoftwareClock();let error=0;
-    for(let i=0;i<2400;i++)error=probe(c,i*250,drift);
-    assert.ok(Math.abs(error)<0.1,`steady error ${error} ms`);
-    assert.ok(Math.abs(c.rate-drift)<0.00001,`rate ${c.rate}`);
-    const rate=c.rate;
-    for(let i=2400;i<2480;i++) c.capture(i*250);
-    const actual=origin+ns(620000*(1+drift));
-    assert.ok(Math.abs(Number(c.capture(620000)-actual)/1e6)<0.3,"20 seconds of holdover preserves frequency");
-    assert.equal(c.rate,rate);
-    for(let i=2481;i<2880;i++)error=probe(c,i*250,drift,1);
-    assert.ok(Math.abs(error)<0.15,`phase convergence ${error} ms`);
+
+test("clock learns positive and negative drift and holds frequency through probe loss", () => {
+  for (const drift of [-0.0002,0.0002]) {
+    const c = new ProbePeer();
+    for (let i=0;i<2400;i++) c.probe(i*250,drift);
+    const current=c.estimate(600000), later=c.estimate(620000);
+    assert.ok(Math.abs(current.rate-drift)<0.00001);
+    assert.ok(Math.abs(Number(current.offset_ns-origin-ns(600000*drift)))<100000);
+    assert.ok(Math.abs(Number(later.offset_ns-origin-ns(620000*drift)))<300000);
+    assert.equal(later.rate,current.rate);
+    for(let i=2481;i<2880;i++) c.probe(i*250,drift,1);
+    assert.ok(Math.abs(Number(c.estimate(720000).offset_ns-origin-ns(720000*drift+1)))<150000);
+    c.peer.free();
   }
 });
-test("isolated asymmetric spikes do not replace learned frequency",()=>{
-  const c=new SoftwareClock();for(let i=0;i<800;i++)probe(c,i*250,0.0001);
-  const before=c.rate;probe(c,200000,0.0001,0,80,1);
-  assert.ok(Math.abs(c.rate-before)<0.000001);
-  let error=0;for(let i=801;i<900;i++)error=probe(c,i*250,0.0001);
-  assert.ok(Math.abs(error)<0.1);
-});
-test("a confirmed clock-origin step reinitializes phase and rate before realigning",()=>{
-  const c=new SoftwareClock();for(let i=0;i<100;i++)probe(c,i*250,0);
-  for(let i=100;i<110;i++)probe(c,i*250,0,2000);
-  assert.equal(c.aligned,true);assert.equal(c.offset,origin+2_000_000_000n);assert.equal(c.rate,0);
+
+test("isolated asymmetric and low-delay spikes do not teach a spurious rate; repeated origin changes realign", () => {
+  const c=new ProbePeer();
+  for(let i=0;i<800;i++) c.probe(i*250);
+  c.probe(200000,0,5,0.25,0.25);
+  c.probe(200250);
+  assert.equal(c.estimate(200252).offset_ns,origin);
+  c.probe(200500,0,0,80,1);
+  for(let i=803;i<820;i++) c.probe(i*250);
+  assert.equal(c.estimate(205000).rate,0);
+  c.probe(205000,0,5,0.25,0.25); c.probe(205250,0,5,0.25,0.25);
+  assert.ok(c.estimate(205252).rate>0);
+  for(let i=822;i<850;i++) c.probe(i*250,0,2000);
+  assert.equal(c.estimate(212500).offset_ns,origin+2_000_000_000n);
+  assert.equal(c.estimate(212500).rate,0);
+  c.peer.free();
 });
 
-test("an isolated low-delay spike cannot confirm itself on the next ordinary response", () => {
-  const c=new SoftwareClock(); for(let i=0;i<800;i++) probe(c,i*250,0);
-  probe(c,200000,0,5,0.25,0.25);
-  assert.equal(c.rate,0); assert.equal(c.phase,0);
-  probe(c,200250,0);
-  assert.equal(c.rate,0); assert.equal(c.phase,0); assert.equal(c.offset,origin);
-  for(let i=802;i<820;i++) probe(c,i*250,0);
-  assert.equal(c.offset,origin);
-  // A distinct observation can corroborate a persistent step.
-  probe(c,205000,0,5,0.25,0.25); probe(c,205250,0,5,0.25,0.25);
-  assert.ok(c.phase>0.0049); assert.ok(c.rate>0);
-});
-
-test("four-timestamp observations clamp delay to the supplied browser precision", () => {
-  for(const precision of [100_000n,2_000_000n]) {
-    const c=new SoftwareClock(precision);
-    const {observation}=c.observe(1000n,1200n,1300n,1300n,0.0013);
-    assert.equal(observation.residualNs,100n); assert.equal(observation.delay,precision);
+test("four-timestamp observations use the precision supplied by the browser", () => {
+  for (const precision of [BROWSER_CLOCK_PRECISION_NS,2_000_000n]) {
+    const c=new ProbePeer(precision);
+    const first=c.exchange(1000n,1200n,1300n,1300n);
+    assert.equal(first.observation.residual_ns,100n);
+    assert.equal(first.observation.delay_ns,precision);
+    const second=c.exchange(2000n,2200n,2300n,2050n);
+    assert.equal(second.observation.residual_ns,225n);
+    assert.equal(second.observation.delay_ns,precision);
+    c.peer.free();
   }
-  const c=new SoftwareClock(); assert.equal(c.precisionNs,100_000n);
-  const result=c.observe(1000n,1200n,1300n,1050n,0.00105);
-  assert.equal(result.observation.delay,100_000n);
-  assert.equal(result.observation.residualNs,225n);
 });
 
-test("estimate snapshots are explicit, immutable mappings independent of earlier queries", () => {
-  const first=new SoftwareClock(), second=new SoftwareClock();
-  for(let i=0;i<800;i++){probe(first,i*250,0.0001);probe(second,i*250,0.0001);}
-  const before=first.estimate(200000)!, offset=before.offset;
-  first.estimate(200250);
-  assert.equal(before.offset,offset,"Reading a later mapping cannot mutate an earlier snapshot");
-  assert.ok(Math.abs(Number(first.estimate(200500)!.offset-second.estimate(200500)!.offset))<=1);
-});
-
-
-test("phase integration is independent of frame cadence through clipping and holdover", () => {
-  for (const phase of [-0.005, -0.0005, 0.0005, 0.005]) {
-    const frequent=new SoftwareClock(), sparse=new SoftwareClock();
-    for(const clock of [frequent,sparse]) { clock.advance(0); clock.phase=phase; clock.rate=0.0001; }
-    for(let i=1;i<2000;i++) frequent.advance(i*16.7);
-    frequent.advance(35000); sparse.advance(35000);
-    assert.ok(Math.abs(Number(frequent.offset-sparse.offset))<=1, `phase ${phase}`);
-    assert.ok(Math.abs(frequent.phase-sparse.phase)<1e-12);
-    const offset=frequent.offset;
-    frequent.advance(34000); frequent.advance(35000);
-    assert.equal(frequent.offset,offset,"An earlier mapping query cannot replay elapsed time");
+test("estimated mapping and holdover are independent of render frequency", () => {
+  const frequent=new ProbePeer(), sparse=new ProbePeer();
+  for(const c of [frequent,sparse]) {
+    for(let i=0;i<800;i++) c.probe(i*250,0.0001,i>=790?5:0);
   }
+  const original=frequent.estimate(200000), offset=original.offset_ns;
+  for(let i=1;i<2000;i++) frequent.estimate(200000+i*16.7);
+  assert.equal(frequent.estimate(235000).offset_ns,sparse.estimate(235000).offset_ns);
+  assert.equal(original.offset_ns,offset);
+  frequent.peer.free(); sparse.peer.free();
 });

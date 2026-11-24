@@ -1,7 +1,7 @@
 // PRO-0020/21/24/28 using a generated Node package and complete host messages.
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import { Client, Server } from "../js/pkg/teleoperator_bindings.js";
+import { Client, Server, consumptionSchedule } from "../js/pkg/teleoperator_bindings.js";
 
 const at = 2n ** 53n + 11n;
 const max = 2n ** 64n - 1n;
@@ -40,19 +40,30 @@ client.command({Subscribe: request});
 transfer(client, server);
 transfer(server, client);
 assert.equal(server.requestedTarget(7, at), at);
+client.enableDeliveryLead(7);
+assert.equal(client.deliveryLead(7),null);
+assert.equal(client.missedDeliveryBudget(7,1n,0n),false);
+assert.equal(client.receiveMessage(1,Uint8Array.of(9),at),"discarded");
+assert.deepEqual(consumptionSchedule(100n,4n,-20n,10n,2n,1n),
+  { interval:100n, phase:71n, prediction_offset:13n });
 for (const [index, target, unsigned] of [[0n, null, max], [1n, 0n, max-1n]]) {
   const now = at + index * request.interval;
   const acquisition = {id: 7, number: index+1n, acquired_at: now, predicted_for: target, bundles: [[], [{Unsigned: unsigned}]]};
   assert.throws(() => server.observe({...acquisition, acquired_at: max+1n}));
   assert.throws(() => server.observe({...acquisition, bundles: [[], [{Unsigned: max+1n}]]}));
   server.observe(acquisition);
-  transfer(server, client, now);
+  const wire=transfer(server, client, now);
   const packet=client.poll().at(-1).Publication;
   const b=packet.bundles.find(b=>b.index === 1n);
   assert.equal(b.sequence, index);
   assert.equal(b.acquired_at, now);
   assert.equal(b.predicted_for, target);
   assert.equal(b.values[0].Unsigned, unsigned);
+  const key=client.selectedKeys(7,now)[1];
+  assert.deepEqual(key,{position:index,received_at:now,predicted_for:target});
+  transfer(client,server,now);
+  assert.deepEqual(client.receiveMessage(1,wire,now),{publication:7});
+  assert.deepEqual(client.poll(),[]);
   transfer(client,server,now);
 }
 // Clock capture through the foreign calls at receipt and submission. The server
@@ -64,7 +75,8 @@ client.submitted(probe.token,true);
 server.receive(probe.channel,probe.bytes,t2);
 const response=server.prepare(t3);
 server.submitted(response.token,true);
-client.receive(response.channel,response.bytes,t4);
+assert.equal(client.receiveMessage(response.channel,response.bytes,t4),"clock");
+assert.equal(client.upperOffset(t4),-4988n);
 assert.equal(client.clockEstimate(t4).offset_ns,-5_000n);
 assert.equal(client.poll().at(-1).Clock.observation.residual_ns,-5_000n);
 

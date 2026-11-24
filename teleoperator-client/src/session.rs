@@ -150,6 +150,7 @@ struct Active {
     bundles: Vec<Bundle>,
     newest: Option<i128>,
     lead: Option<DeliveryLead>,
+    automatic_lead: bool,
 }
 
 impl Active {
@@ -167,6 +168,7 @@ impl Active {
             bundles,
             newest: None,
             lead: None,
+            automatic_lead: false,
         }
     }
 
@@ -217,7 +219,10 @@ impl Active {
                 values,
                 counter_deltas,
             });
-            if received.predicted_for.is_some() {
+            if received
+                .predicted_for
+                .is_some_and(|t| t > received.acquired_at)
+            {
                 while bundle
                     .predictions
                     .front()
@@ -250,6 +255,30 @@ struct InFlight {
     probe: Option<u32>,
 }
 
+/// A valid publication may be older than every retained bundle and still
+/// count as received and acknowledge its included on-change state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiveOutcome {
+    Publication(u32),
+    Control,
+    Clock,
+    Discarded,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct SelectionKey {
+    pub position: i128,
+    pub received_at: u64,
+    pub predicted_for: Option<u64>,
+}
+
+struct ProbeBound {
+    sent_at: u64,
+    received_at: u64,
+    offset: i128,
+}
+
 pub struct ClientSession {
     phase: Phase,
     capabilities: Option<Arc<Capabilities>>,
@@ -261,6 +290,7 @@ pub struct ClientSession {
     acks: VecDeque<(u32, Vec<u8>)>,
     probe_queued: bool,
     outstanding: BTreeMap<u32, (u64, i128)>,
+    probe_bounds: VecDeque<ProbeBound>,
     next_probe: Option<u32>,
     next_probe_at: Option<u64>,
     next_token: u64,
@@ -296,6 +326,7 @@ impl ClientSession {
             acks: VecDeque::new(),
             probe_queued: false,
             outstanding: BTreeMap::new(),
+            probe_bounds: VecDeque::new(),
             next_probe: Some(0),
             next_probe_at: None,
             next_token: 0,
@@ -343,6 +374,61 @@ impl ClientSession {
                 .map(|b| b.selected(effect_at))
                 .collect(),
         )
+    }
+
+    /// References to retained observations, avoiding copies of their values on
+    /// every consumption tick. effect_at is in the server clock domain.
+    pub fn selected_keys(
+        &self,
+        id: u32,
+        effect_at: Option<u64>,
+    ) -> Option<Vec<Option<SelectionKey>>> {
+        self.active.get(&id).map(|sub| {
+            sub.bundles
+                .iter()
+                .map(|bundle| {
+                    bundle.selected(effect_at).map(|b| SelectionKey {
+                        position: b.position,
+                        received_at: b.received_at,
+                        predicted_for: b.predicted_for,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// T2 follows the host's send instant. Bound the offset with recent probes,
+    /// allowing for the host's measured precision and 1000 ppm of relative drift.
+    pub fn upper_offset(&self, now: u64) -> Option<i128> {
+        self.probe_bounds
+            .iter()
+            .filter(|b| now >= b.received_at && now - b.received_at <= 2_000_000_000)
+            .map(|b| {
+                b.offset
+                    + i128::from(self.precision_ns)
+                    + i128::from((now - b.sent_at).div_ceil(1000))
+            })
+            .min()
+    }
+
+    /// Opt in a subscription without identifying any device class in the library.
+    pub fn enable_delivery_lead(&mut self, id: u32) -> Result<(), String> {
+        let active = self
+            .active
+            .get_mut(&id)
+            .ok_or("Unknown active subscription")?;
+        active.lead.get_or_insert_with(DeliveryLead::default);
+        active.automatic_lead = true;
+        Ok(())
+    }
+    pub fn delivery_lead(&self, id: u32) -> Option<u64> {
+        self.active.get(&id)?.lead.as_ref()?.estimate()
+    }
+    pub fn missed_delivery_budget(&self, id: u32, budget: u64, since: u64) -> bool {
+        self.active
+            .get(&id)
+            .and_then(|s| s.lead.as_ref())
+            .is_some_and(|lead| lead.missed_budget_since(budget, since))
     }
 
     fn event_capacity(&self) -> Result<(), String> {
@@ -583,15 +669,19 @@ impl ClientSession {
         if let Some(control) = flight.control {
             if !submitted {
                 self.controls.push_front(control);
-            } else if let Some((id, timing)) = control.schedule
-                && let Some(active) = self.active.get_mut(&id)
-            {
-                active.request.interval = timing.interval;
-                active.request.phase = timing.phase;
-                active.request.prediction_offset = timing.prediction_offset;
-                if let Some(lead) = active.lead.as_mut() {
-                    // A disciplined offset is an estimate, not a hard upper bound.
-                    lead.schedule_changed(flight.sent_at, None);
+            } else if let Some((id, timing)) = control.schedule {
+                let upper = self
+                    .upper_offset(flight.sent_at)
+                    .map(|offset| i128::from(flight.sent_at) + offset);
+                if let Some(active) = self.active.get_mut(&id) {
+                    let grid_changed = active.request.interval != timing.interval
+                        || active.request.phase != timing.phase;
+                    active.request.interval = timing.interval;
+                    active.request.phase = timing.phase;
+                    active.request.prediction_offset = timing.prediction_offset;
+                    if grid_changed && let Some(lead) = active.lead.as_mut() {
+                        lead.schedule_changed(flight.sent_at, upper);
+                    }
                 }
             }
         }
@@ -609,6 +699,18 @@ impl ClientSession {
         bytes: &[u8],
         received_at: u64,
     ) -> Result<(), String> {
+        self.receive_message(channel, bytes, received_at)
+            .map(|_| ())
+    }
+
+    /// Process one message and report whether the receiver recognized it,
+    /// including duplicate publications which produced no applied bundle.
+    pub fn receive_message(
+        &mut self,
+        channel: Channel,
+        bytes: &[u8],
+        received_at: u64,
+    ) -> Result<ReceiveOutcome, String> {
         if received_at == u64::MAX {
             return Err("Invalid local instant".into());
         }
@@ -619,16 +721,24 @@ impl ClientSession {
             self.event_capacity()?;
         }
         if bytes.first() == Some(&9) {
-            if bytes.len() <= self.receive_limit {
-                self.publication(channel, bytes, received_at);
-            }
-            return Ok(());
+            return Ok(if bytes.len() <= self.receive_limit {
+                self.publication(channel, bytes, received_at)
+                    .map_or(ReceiveOutcome::Discarded, ReceiveOutcome::Publication)
+            } else {
+                ReceiveOutcome::Discarded
+            });
         }
         if channel == Channel::Unreliable {
-            if bytes.first() == Some(&11) && bytes.len() <= self.receive_limit {
-                self.clock_response(bytes, received_at);
-            }
-            return Ok(());
+            return Ok(
+                if bytes.first() == Some(&11)
+                    && bytes.len() <= self.receive_limit
+                    && self.clock_response(bytes, received_at).is_some()
+                {
+                    ReceiveOutcome::Clock
+                } else {
+                    ReceiveOutcome::Discarded
+                },
+            );
         }
         let result = if bytes.len() > self.receive_limit {
             Err("Reliable control exceeds receive limit".into())
@@ -639,7 +749,7 @@ impl ClientSession {
         if let Err(reason) = &result {
             self.retire(reason.clone());
         }
-        result
+        result.map(|()| ReceiveOutcome::Control)
     }
 
     fn control(&mut self, msg: Message, at: u64) -> Result<(), String> {
@@ -683,33 +793,33 @@ impl ClientSession {
         Ok(())
     }
 
-    fn publication(&mut self, channel: Channel, bytes: &[u8], at: u64) {
-        let Some(id_bytes) = bytes.get(1..5) else {
-            return;
-        };
+    fn publication(&mut self, channel: Channel, bytes: &[u8], at: u64) -> Option<u32> {
+        let id_bytes = bytes.get(1..5)?;
         let id = u32::from_le_bytes(id_bytes.try_into().unwrap());
         let replacing = self.pending.contains_key(&id);
         if (replacing && channel == Channel::Unreliable) || self.stopping.contains(&id) {
-            return;
+            return None;
         }
+        let automatic = self.active.get(&id)?.automatic_lead;
+        let observation_clock = automatic
+            .then(|| self.clock.estimate(at).zip(self.upper_offset(at)))
+            .flatten();
         let (Some(sub), Some(caps)) = (self.active.get_mut(&id), self.capabilities.as_ref()) else {
-            return;
+            return None;
         };
         if sub.request.channel != channel as u8 {
-            return;
+            return None;
         }
         let Ok(packet) = wire::decode_publication(bytes, caps, &sub.request) else {
-            return;
+            return None;
         };
         let position = if let (Some(format), Some(seq)) =
             (sub.request.sequence_number_format, packet.sequence)
         {
-            let Some(position) = format.position(seq, sub.newest) else {
-                return;
-            };
+            let position = format.position(seq, sub.newest)?;
             if !replacing && packet.bundles.iter().skip(1).any(Option::is_some) {
                 let Ok(bytes) = wire::encode_acknowledgment(id, seq, format) else {
-                    return;
+                    return None;
                 };
                 if self.acks.len() == MAX_ACKS {
                     self.acks.pop_front();
@@ -720,32 +830,47 @@ impl ClientSession {
         } else {
             i128::from(packet.acquired_at)
         };
+        if sub.newest.is_none_or(|n| position > n)
+            && let Some((clock, upper_offset_ns)) = observation_clock
+        {
+            sub.lead.get_or_insert_with(DeliveryLead::default).observe(
+                sub.request.timing(),
+                DeliveryObservation {
+                    acquired_at: packet.acquired_at,
+                    received_at: at,
+                    clock,
+                    upper_offset_ns,
+                    position: packet.sequence.map(|_| position),
+                },
+                self.precision_ns,
+            );
+        }
         let bundles = sub.apply(caps, packet, position, at);
         if self.publication_events && !bundles.is_empty() {
             self.events
                 .push_back(ClientEvent::Publication { id, bundles });
         }
+        Some(id)
     }
 
-    fn clock_response(&mut self, bytes: &[u8], at: u64) {
+    fn clock_response(&mut self, bytes: &[u8], at: u64) -> Option<()> {
         let t4 = self.clock.capture(at);
         let Ok((id, t2, t3)) = wire::decode_clock_response(bytes) else {
-            return;
+            return None;
         };
-        let Some(&(sent, t1)) = self.outstanding.get(&id) else {
-            return;
-        };
+        let &(sent, t1) = self.outstanding.get(&id)?;
         if at < sent || at - sent > PROBE_TTL {
-            return;
+            return None;
         }
         let Ok((observation, update)) = self.clock.observe(t1, t2, t3, t4, at) else {
-            return;
+            return None;
         };
         self.outstanding.remove(&id);
         if update != ClockUpdate::Observed {
             self.outstanding.clear();
         }
         if update == ClockUpdate::OriginChanged {
+            self.probe_bounds.clear();
             for sub in self.active.values_mut() {
                 sub.lead = None;
                 for bundle in &mut sub.bundles {
@@ -753,11 +878,22 @@ impl ClientSession {
                 }
             }
         }
+        if update != ClockUpdate::OriginChanged {
+            if self.probe_bounds.len() >= 128 {
+                self.probe_bounds.pop_front();
+            }
+            self.probe_bounds.push_back(ProbeBound {
+                sent_at: sent,
+                received_at: at,
+                offset: i128::from(t2) - i128::from(sent),
+            });
+        }
         self.events.push_back(ClientEvent::Clock {
             observation,
             update,
             estimate: self.clock.estimate(at),
         });
+        Some(())
     }
 
     pub(crate) fn retire(&mut self, reason: String) {
@@ -773,6 +909,7 @@ impl ClientSession {
         self.next_probe_at = None;
         self.flight = None;
         self.clock.reset();
+        self.probe_bounds.clear();
         self.events.clear();
         self.events.push_back(ClientEvent::Closed { reason });
     }

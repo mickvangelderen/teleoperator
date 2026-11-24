@@ -294,3 +294,103 @@ fn schedule_update_preserves_delivery_lead_across_phase_edit_and_retry() {
     assert_eq!(s.active_request(1).unwrap().phase, 1000);
     assert_eq!(observe(&mut s, 200_001_000), Some(2_000_000));
 }
+
+// A dashboard counts valid duplicates separately from malformed/early records.
+// Render ticks request keys into the data it already received.
+#[test]
+fn receive_outcomes_and_selection_keys_preserve_forward_prediction_semantics() {
+    use teleoperator_client::ReceiveOutcome;
+    let mut s = ready();
+    let frame = |seq, timestamp, target, value| {
+        wire::encode(&Message::Publication(
+            wire::publication_body(
+                1,
+                timestamp,
+                target,
+                Some(SequenceNumberFormat::U16),
+                Some(seq),
+                &[Some(&[]), Some(&[value])],
+            )
+            .unwrap(),
+        ))
+    };
+    let early = frame(0, 100, Some(200), 1);
+    assert_eq!(
+        s.receive_message(Unreliable, &early, 10).unwrap(),
+        ReceiveOutcome::Discarded
+    );
+    subscribe(&mut s, Unreliable);
+    for (seq, ts, target, at) in [(0, 100, Some(200), 40), (1, 110, Some(205), 41)] {
+        let bytes = frame(seq, ts, target, 1);
+        assert_eq!(
+            s.receive_message(Unreliable, &bytes, at).unwrap(),
+            ReceiveOutcome::Publication(1)
+        );
+    }
+    let key = s.selected_keys(1, Some(201)).unwrap()[1].unwrap();
+    assert_eq!(
+        (key.position, key.received_at, key.predicted_for),
+        (0, 40, Some(200))
+    );
+    while s.pop_event().is_some() {}
+    assert_eq!(
+        s.receive_message(Unreliable, &early, 42).unwrap(),
+        ReceiveOutcome::Publication(1)
+    );
+    assert!(s.pop_event().is_none());
+    // A source may return a past target. Keep it as metadata on the latest
+    // sample, then stop selecting earlier predictions for that bundle.
+    s.receive_message(Unreliable, &frame(2, 120, Some(115), 3), 43)
+        .unwrap();
+    let key = s.selected_keys(1, Some(200)).unwrap()[1].unwrap();
+    assert_eq!((key.position, key.predicted_for), (2, Some(115)));
+    assert_eq!(
+        s.receive_message(Unreliable, &[9], 45).unwrap(),
+        ReceiveOutcome::Discarded
+    );
+    assert_eq!(
+        s.receive_message(Unreliable, &[11], 45).unwrap(),
+        ReceiveOutcome::Discarded
+    );
+}
+
+#[test]
+fn automatic_lead_uses_recent_upper_bound_from_captured_server_receive_time() {
+    let mut s = ready();
+    subscribe(&mut s, Unreliable);
+    s.enable_delivery_lead(1).unwrap();
+    let base = 1_000_000_000;
+    s.request_probe().unwrap();
+    let id = wire::decode_clock_request(&send(&mut s, base)).unwrap();
+    // Clocks agree. The outbound path takes 1 ms and the return path 3 ms.
+    // The estimated (symmetric) offset is -1 ms, but T2-send bounds it above.
+    let reply = wire::try_clock_response(id, base + 1_000_000, base + 1_000_000).unwrap();
+    assert_eq!(
+        s.receive_message(Unreliable, &reply, base + 4_000_000)
+            .unwrap(),
+        teleoperator_client::ReceiveOutcome::Clock
+    );
+    assert_eq!(s.upper_offset(base + 4_000_000), Some(1_005_000));
+    for seq in 1..=10 {
+        let slot = base + seq * 20_000_000;
+        let data = wire::publication_body(
+            1,
+            slot,
+            None,
+            Some(SequenceNumberFormat::U16),
+            Some(seq),
+            &[Some(&[]), None],
+        )
+        .unwrap();
+        s.receive(
+            Unreliable,
+            &wire::encode(&Message::Publication(data)),
+            slot + 3_000_000,
+        )
+        .unwrap();
+    }
+    assert_eq!(s.delivery_lead(1), Some(2_000_000));
+    assert!(s.missed_delivery_budget(1, 1_000_000, base));
+    assert!(!s.missed_delivery_budget(1, 2_000_000, base));
+    assert!(s.upper_offset(base + 2_004_000_001).is_none());
+}

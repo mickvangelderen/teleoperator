@@ -1,11 +1,11 @@
 import { setClock } from "./clock-fixture";
-import { timing, NON_MAX } from "../src/protocol";
+import { timing, NON_MAX } from "./protocol-wire";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { decodeServer, MAX_SERVER_MESSAGE, restGroup, compatible, counterDelta, decodeTracking, updateSchedule, validateTiming, offer, subscribe, unsubscribe, validateCapabilities, validateRequest } from "../src/protocol";
-import type { Capabilities, Request } from "../src/protocol";
-import { Session, selectedBundle } from "../src/session";
+import { decodeServer, MAX_SERVER_MESSAGE, restGroup, compatible, counterDelta, decodeTracking, updateSchedule, validateTiming, offer, subscribe, unsubscribe, validateCapabilities, validateRequest } from "./protocol-wire";
+import type { Capabilities, Request } from "./protocol-wire";
+import { Session, selectedBundle } from "./session-fixture";
 import { currentValues, spatialFrames, valueText } from "../src/tracking-view";
 const spec = JSON.parse(readFileSync(new URL("../../protocol/testdata/specification-v1.json", import.meta.url), "utf8"));
 const wire = (hex: string) => new Uint8Array(Buffer.from(hex, "hex"));
@@ -230,10 +230,10 @@ test("fresh ids isolate delayed old-layout datagrams; reliable same-id replaceme
 test("wrong direction/phase, invalid capabilities and invalid selections are rejected", () => {
   assert.throws(()=>new Session().receive({tag:5,id:7}));
   assert.throws(()=>new Session().receive({tag:2,version:2}));
-  const s=accepted(); assert.throws(()=>s.receive({tag:3,capabilities:c}));
-  assert.throws(()=>s.receive({tag:5,id:99}));
-  assert.throws(()=>s.receive({tag:6,id:99,reason:"no"}));
-  assert.doesNotThrow(()=>s.receive({tag:8,id:99,reason:"Already ended"}));
+  assert.throws(()=>accepted().receive({tag:3,capabilities:c}));
+  assert.throws(()=>accepted().receive({tag:5,id:99}));
+  assert.throws(()=>accepted().receive({tag:6,id:99,reason:"no"}));
+  assert.doesNotThrow(()=>accepted().receive({tag:8,id:99,reason:"Already ended"}));
   for(const r of [{...request,interval:0n},{...request,bundles:[]},{...request,bundles:[[],[]]},{...request,bundles:[[{descriptor:0,format:1,space:2}]]}]) assert.throws(()=>validateRequest(c,r));
   for (const r of [{...request,...timing(201)}, {...request,bundles:[[]]}, {...request,bundles:[[request.bundles[0][0],request.bundles[0][0]]]}]) assert.doesNotThrow(()=>validateRequest(c,r));
 });

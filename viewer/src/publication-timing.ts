@@ -1,5 +1,6 @@
 import type { Timing } from "./protocol";
 import { median } from "./statistics";
+import { consumptionSchedule } from "./wasm-client";
 
 import type { ClockEstimate } from "./clock";
 const ns = (ms: number) => BigInt(Math.round(ms * 1e6));
@@ -72,11 +73,9 @@ export class PublicationTiming {
     const anchor = this.lastFrame + callbackDelay;
     const framesAhead = Math.max(1, Math.ceil((now + transit + 2 + lead - anchor) / cadence));
     const renderAt = anchor + framesAhead * cadence;
-    return {
-      interval,
-      phase: modulo(ns(renderAt - lead) + clock.offset, interval),
-      predictionOffset: ns(lead + renderToPhotonMs),
-    };
+    const effect = ns(renderAt + renderToPhotonMs);
+    const schedule = consumptionSchedule(interval, effect, clock.offset, ns(transit), ns(Math.min(50, receiveCost)), ns(arrivalMargin + renderToPhotonMs));
+    if (schedule) return { interval: schedule.interval, phase: schedule.phase, predictionOffset: schedule.prediction_offset };
   }
 }
 

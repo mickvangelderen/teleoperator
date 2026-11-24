@@ -196,3 +196,105 @@ impl Server {
         check(check(self.0.server_mut())?.set_rate_limit(hz))
     }
 }
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(typescript_type = "ReceiveOutcome")]
+    pub type Outcome;
+    #[wasm_bindgen(typescript_type = "(SelectionKey | null)[]")]
+    pub type Selection;
+    #[wasm_bindgen(typescript_type = "Timing | null")]
+    pub type Schedule;
+}
+
+fn instant(value: Int) -> JsResult<u64> {
+    let ns = bigint(value)?;
+    if ns == u64::MAX {
+        Err(JsError::new("Reserved instant"))
+    } else {
+        Ok(ns)
+    }
+}
+
+#[wasm_bindgen]
+impl Client {
+    /// A valid duplicate counts as a received publication even if its retained
+    /// observations were unchanged. Discarded traffic never produces new state.
+    #[wasm_bindgen(js_name = receiveMessage)]
+    pub fn receive_message(
+        &mut self,
+        channel: ChannelArg,
+        bytes: &[u8],
+        at: Int,
+    ) -> JsResult<Outcome> {
+        let channel = check(Channel::try_from(decode::<u8>(channel.into())?))?;
+        encode(&check(check(self.0.client_mut())?.receive_message(
+            channel,
+            bytes,
+            instant(at)?,
+        ))?)
+    }
+
+    /// Identify the accepted observations selected for a consumption instant.
+    /// Values are already owned by the host from earlier publication events.
+    #[wasm_bindgen(js_name = selectedKeys)]
+    pub fn selected_keys(&mut self, id: Num, effect_at: Deadline) -> JsResult<Selection> {
+        let effect_at: JsValue = effect_at.into();
+        let target = if effect_at.is_null() {
+            None
+        } else {
+            Some(instant(effect_at.unchecked_into())?)
+        };
+        let selected = check(self.0.client_mut())?
+            .selected_keys(decode(id.into())?, target)
+            .ok_or_else(|| JsError::new("Unknown active subscription"))?;
+        encode(&selected)
+    }
+
+    #[wasm_bindgen(js_name = upperOffset)]
+    pub fn upper_offset(&mut self, now: Int) -> JsResult<Deadline> {
+        encode(&check(self.0.client_mut())?.upper_offset(instant(now)?))
+    }
+
+    #[wasm_bindgen(js_name = enableDeliveryLead)]
+    pub fn enable_delivery_lead(&mut self, id: Num) -> JsResult<()> {
+        check(check(self.0.client_mut())?.enable_delivery_lead(decode(id.into())?))
+    }
+
+    #[wasm_bindgen(js_name = deliveryLead)]
+    pub fn delivery_lead(&mut self, id: Num) -> JsResult<Deadline> {
+        encode(&check(self.0.client_mut())?.delivery_lead(decode(id.into())?))
+    }
+
+    #[wasm_bindgen(js_name = missedDeliveryBudget)]
+    pub fn missed_delivery_budget(&mut self, id: Num, budget: Int, since: Int) -> JsResult<bool> {
+        Ok(check(self.0.client_mut())?.missed_delivery_budget(
+            decode(id.into())?,
+            instant(budget)?,
+            instant(since)?,
+        ))
+    }
+}
+
+#[wasm_bindgen(js_name = consumptionSchedule)]
+pub fn consumption_schedule(
+    interval: Int,
+    local_consumption: Int,
+    offset_ns: Int,
+    transit: Int,
+    processing: Int,
+    margin: Int,
+) -> JsResult<Schedule> {
+    let offset: JsValue = offset_ns.into();
+    if !offset.is_bigint() {
+        return Err(JsError::new("Expected a signed bigint offset"));
+    }
+    encode(&teleoperator_client::schedule::consumption_schedule(
+        bigint(interval)?,
+        instant(local_consumption)?,
+        decode(offset)?,
+        bigint(transit)?,
+        bigint(processing)?,
+        bigint(margin)?,
+    ))
+}

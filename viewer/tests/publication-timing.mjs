@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 export async function checkPublicationTimingModel(page) {
   const results = await page.evaluate(async () => {
     const connectionUrl = performance.getEntriesByType("resource").find(e => new URL(e.name).pathname === "/src/connection.ts")?.name ?? "/src/connection.ts";
+    const { receive } = await import("/tests/session-fixture.ts");
     const { Connection } = await import(connectionUrl);
     const { timing } = await import("/src/protocol.ts");
     const realPeer = window.RTCPeerConnection;
@@ -25,10 +26,10 @@ export async function checkPublicationTimingModel(page) {
     try {
       for (const transit of [0.5, 12, 80]) for (const offset of [9_007_199_254_740_993n, -900_000_000n]) {
         const c = new Connection(() => {}), frames = [];
-        c.session.receive({ tag: 2, version: 1 });
-        c.session.receive({ tag: 3, capabilities: { skeletons: [], groups: [90], descriptors: [{ id: "pose", name: "pose", description: "", kind: 10, formats: [11], spaces: [2], group: 0 }] } });
+        receive(c.session, { tag: 2, version: 1 });
+        receive(c.session, { tag: 3, capabilities: { skeletons: [], groups: [90], descriptors: [{ id: "pose", name: "pose", description: "", kind: 10, formats: [11], spaces: [2], group: 0 }] } });
         c.publish({ id: 1, group: 0, delivery: 1, ...timing(60), sequenceNumberFormat: null, bundles: [ [{ descriptor: 0, format: 11, space: 2 }]] }, true);
-        c.session.receive({ tag: 5, id: 1 });
+        receive(c.session, { tag: 5, id: 1 });
         let count = 0;
         for (let i = 0; i < 260; i++) {
           const now = 1000 + i * 1000 / 60;
@@ -131,26 +132,42 @@ export async function checkAutomaticPublicationTiming(page) {
       const session = window.publicationTimingCheck.connection.session;
       const sub = [...session.active.values()].find(s => s.request.group === 0);
       const index = sub.request.bundles[0].findIndex(s => session.capabilities.descriptors[s.descriptor].id === "/user/head/input/pose");
-      const bundle = sub.bundles[0], packet = bundle.packet, tracking = Object.getOwnPropertyDescriptor(session, "tracking"), update = SpatialView.prototype.update;
+      const { interceptPublications } = await import("/tests/session-fixture.ts");
+      const { components, sequenceWidth, width } = await import("/src/protocol.ts");
+      const { request } = sub, selections = request.bundles[0];
+      const xOffset = 21 + sequenceWidth(request.sequenceNumberFormat)
+        + Math.ceil((request.bundles.length - 1) / 8)
+        + Math.ceil(selections.filter(s => s.format === 1).length / 8)
+        + selections.slice(0, index).reduce((n, s) => n + components(session.capabilities.descriptors[s.descriptor].kind) * width(s.format), 0);
+      if (selections[index].format !== 10 || request.sequenceNumberFormat !== null) throw Error("Expected continuous f32 head pose");
       const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      let position;
-      session.tracking = () => null;
+      let bytes, position;
+      const restore = interceptPublications(session, (_, wire, at, deliver) => {
+        if (new DataView(wire.buffer, wire.byteOffset).getUint32(1, true) !== request.id) return deliver();
+        if (bytes) return null;
+        bytes = wire.slice();
+        return deliver();
+      });
+      const update = SpatialView.prototype.update;
       SpatialView.prototype.update = function (poses, sources, ...rest) {
         position = poses.poses[sources.indexOf("head")]?.position[0];
         return update.call(this, poses, sources, ...rest);
       };
       try {
+        for (let i = 0; !bytes && i < 30; i++) await frame();
+        if (!bytes) throw Error("Expected a live head publication");
         await frame();
-        const before = position;
-        const values = bundle.values.map((v, i) => i === index ? [v[0] + 0.25, ...v.slice(1)] : v);
-        const nextPacket = { ...packet, predictedFor: (packet.predictedFor ?? packet.timestamp) + 16_666_667n, bundles: [values] };
-        sub.packet = nextPacket;
-        sub.bundles[0] = { ...bundle, packet: nextPacket, values, predictions: [], consumed: undefined }; sub.version++;
+        const v = new DataView(bytes.buffer), before = v.getFloat32(xOffset, true);
+        const clock = session.clockEstimate(performance.now());
+        const target = BigInt(Math.round((performance.now() + 15) * 1e6)) + clock.offset;
+        v.setBigUint64(13, target, true);
+        v.setFloat32(xOffset, before + 0.25, true);
+        // Inject the new represented time through the real receiver while holding other head packets.
+        Object.getPrototypeOf(session).unreliable.call(session, bytes, performance.now());
         await frame();
         return { before, after: position };
       } finally {
-        sub.packet = packet; sub.bundles[0] = bundle; sub.version++;
-        if (tracking) Object.defineProperty(session, "tracking", tracking); else delete session.tracking;
+        restore();
         SpatialView.prototype.update = update;
       }
     });

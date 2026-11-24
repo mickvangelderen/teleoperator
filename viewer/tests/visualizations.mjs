@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 export async function checkVisualizationChoices(page) {
   const result = await page.evaluate(async () => {
     const { Visualization } = await import("/src/visualization.ts");
-    const { Session } = await import("/src/session.ts");
+    const { Session } = await import("/tests/session-fixture.ts");
     const { timing } = await import("/src/protocol.ts");
     const { currentValues } = await import("/src/tracking-view.ts");
     const root = document.createElement("section");

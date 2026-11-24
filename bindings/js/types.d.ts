@@ -45,3 +45,5 @@ export type ClientEvent =
 export type ServerEvent = "Negotiated" | "Closed" | { Accepted: Request }
   | { ScheduleUpdated: Request } | { Ended: { id: number; reason: string } };
 export interface PreparedSend { token: bigint; channel: Channel; bytes: Uint8Array; }
+export type ReceiveOutcome = { publication: number } | "discarded" | "control" | "clock";
+export interface SelectionKey { position: bigint; received_at: bigint; predicted_for: bigint | null; }

@@ -98,7 +98,8 @@ export class Connection {
         if (this.control.readyState === "open" && this.tracking.readyState === "open") {
           if (!this.offered) {
             this.offered = true;
-            if (!this.send(this.session.start())) return;
+            this.session.start();
+            if (!this.flush()) return;
             this.state.detail = this.session.detail;
           }
         }
@@ -131,7 +132,7 @@ export class Connection {
             for (const [id, previous] of this.replacements) {
               if (this.session.pending.has(id)) continue;
               this.replacements.delete(id);
-              if (this.session.active.has(id) && this.session.active.has(previous)) this.send(this.session.stop(previous));
+              if (this.session.active.has(id) && this.session.active.has(previous)) this.session.stop(previous);
             }
             for (const id of this.automatic) if (!this.session.active.has(id) && !this.session.pending.has(id)) {
               this.automatic.delete(id); this.scheduleUpdates.delete(id);
@@ -158,7 +159,7 @@ export class Connection {
             receivedPublication = packet !== null;
             if (packet) profiler.trackingArrival(packet.id, `${this.id}:${this.session.active.get(packet.id)?.generation}`, bytes.length, arrivedAt);
           }
-          for (const ack of this.session.takeAcknowledgments()) this.sendUnreliable(ack);
+          if (!this.flush()) return;
           this.emit();
         } catch (error) {
           if (name === "control") this.fail(error instanceof Error ? error.message : "Invalid control message");
@@ -216,35 +217,45 @@ export class Connection {
     }
   }
 
-  private send(bytes: Uint8Array): boolean {
-    try {
-      if (this.control.readyState !== "open" || this.control.bufferedAmount + bytes.length > 1_048_576) throw new Error("Control channel is not ready to send");
+  private flush(): boolean {
+    while (!this.stopped) {
+      const next = this.session.nextSendSize();
+      if (!next) return true;
+      const [kind, size] = next;
+      const reliable = kind === 2, channel = reliable ? this.control : this.tracking;
       const negotiated = this.pc.sctp?.maxMessageSize;
-      const limit = negotiated && Number.isFinite(negotiated) ? Math.min(MAX_CLIENT_MESSAGE, Math.floor(negotiated)) : MAX_CLIENT_MESSAGE;
-      if (limit < 1 || bytes.length > limit) throw new Error("Message exceeds the data channel limit");
-      this.control.send(bytes as Uint8Array<ArrayBuffer>);
-      const now = performance.now();
-      this.recording?.packet("sent", "reliable", bytes, now);
-      profiler.transfer("sent", bytes.length, now);
-      return true;
-    } catch (error) {
-      this.fail(error instanceof Error ? error.message : "Control send failed");
-      return false;
+      const limit = negotiated && Number.isFinite(negotiated) ? Math.min(MAX_CLIENT_MESSAGE, negotiated) : MAX_CLIENT_MESSAGE;
+      const ready = channel.readyState === "open" && size <= limit
+        && channel.bufferedAmount + size <= (reliable ? 1_048_576 : MAX_UNRELIABLE_BACKLOG);
+      if (!ready && reliable) {
+        this.fail(size > limit ? "Message exceeds the data channel limit" : "Control channel is not ready to send");
+        return false;
+      }
+      // Capture T1 only after checking backpressure and report what send() actually did.
+      const now = performance.now(), outgoing = this.session.prepare(now);
+      if (!outgoing) return true;
+      if (!ready) {
+        this.session.submitted(outgoing.token, false);
+        continue;
+      }
+      try {
+        channel.send(outgoing.bytes as Uint8Array<ArrayBuffer>);
+      } catch (error) {
+        this.session.submitted(outgoing.token, false);
+        if (!reliable) continue;
+        this.fail(error instanceof Error ? error.message : "Control send failed");
+        return false;
+      }
+      this.session.submitted(outgoing.token, true);
+      this.recording?.packet("sent", reliable ? "reliable" : "unreliable", outgoing.bytes, now);
+      profiler.transfer("sent", outgoing.bytes.length, now);
     }
-  }
-  private sendUnreliable(bytes: Uint8Array, now = performance.now()) {
-    const limit = this.pc.sctp?.maxMessageSize;
-    if (this.stopped || this.tracking.readyState !== "open" || this.tracking.bufferedAmount + bytes.length > MAX_UNRELIABLE_BACKLOG || (limit && bytes.length > limit)) return;
-    try {
-      this.tracking.send(bytes as Uint8Array<ArrayBuffer>);
-      this.recording?.packet("sent", "unreliable", bytes, now);
-      profiler.transfer("sent", bytes.length, now);
-    } catch { /* Unsent ACKs are dropped; a later pending publication repairs loss. */ }
+    return false;
   }
   private probeClock() {
     if (this.stopped || this.tracking.readyState !== "open" || this.tracking.bufferedAmount > 0) return;
-    const now = performance.now(), bytes = this.session.requestClock(now);
-    if (bytes) this.sendUnreliable(bytes, now);
+    this.session.requestProbe();
+    this.flush();
   }
   isAutomatic(id: number) { return this.automatic.has(id); }
 
@@ -266,7 +277,8 @@ export class Connection {
       if (!next) continue;
       this.scheduleUpdates.set(id, now);
       if (!scheduleNeedsUpdate(schedule, next)) continue;
-      if (!this.send(this.session.changeSchedule(id, next))) return;
+      this.session.changeSchedule(id, next);
+      if (!this.flush()) return;
     }
   }
 
@@ -277,7 +289,6 @@ export class Connection {
   }
 
   publish(request: Request, automaticTiming = false, previousId?: number): PublishResult {
-    let bytes: Uint8Array;
     try {
       const previous = previousId === undefined ? undefined : this.session.active.get(previousId);
       if (previousId !== undefined && (!previous || previous.request.group !== request.group)) throw new Error("The subscription to replace is no longer active");
@@ -286,28 +297,27 @@ export class Connection {
       if (automaticTiming) request = { ...request, ...this.timing.schedule(request, now, this.renderToPhotonMs, this.session.clockEstimate(now), this.session.networkLatency(now), this.session.capabilities?.groups[request.group]) };
       if (previous && previous.request.delivery === request.delivery && previous.request.sequenceNumberFormat === request.sequenceNumberFormat
         && JSON.stringify(previous.request.bundles) === JSON.stringify(request.bundles)) {
-        bytes = this.session.changeSchedule(previous.request.id, request);
-        if (!this.send(bytes)) return { kind: "error", reason: this.state.detail };
+        this.session.changeSchedule(previous.request.id, request);
+        if (!this.flush()) return { kind: "error", reason: this.state.detail };
         if (automaticTiming) this.automatic.add(previous.request.id); else this.automatic.delete(previous.request.id);
         this.scheduleUpdates.delete(previous.request.id);
         this.state.detail = `Subscription ${previous.request.id} timing sent; no confirmation`; this.emit();
         return { kind: "timing", id: previous.request.id };
       }
       request = { ...request, id: this.session.allocateId() };
-      bytes = this.session.request(request);
+      this.session.request(request);
       if (automaticTiming) this.automatic.add(request.id);
       if (previous) this.replacements.set(request.id, previous.request.id);
     }
     catch (error) { this.state.detail = `Selection not sent: ${String(error)}`; this.emit(); return { kind: "error", reason: this.state.detail }; }
-    if (!this.send(bytes)) return { kind: "error", reason: this.state.detail };
+    if (!this.flush()) return { kind: "error", reason: this.state.detail };
     this.state.detail = `Subscription ${request.id} requested…`; this.emit();
     return { kind: "pending", id: request.id };
   }
   unsubscribe(id: number) {
-    let bytes: Uint8Array;
-    try { bytes = this.session.stop(id); }
+    try { this.session.stop(id); }
     catch (error) { this.state.detail = String(error); this.emit(); return; }
-    if (this.send(bytes)) { this.automatic.delete(id); this.scheduleUpdates.delete(id); this.state.detail = `Stopping subscription ${id}…`; this.emit(); }
+    if (this.flush()) { this.automatic.delete(id); this.scheduleUpdates.delete(id); this.state.detail = `Stopping subscription ${id}…`; this.emit(); }
   }
 
   private emit() {

@@ -1,9 +1,9 @@
 import { timing, NON_MAX } from "../src/protocol";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Session } from "../src/session";
+import { Session } from "./session-fixture";
 import { spatialFrames, staleBundle } from "../src/tracking-view";
-import type { Capabilities, Value } from "../src/protocol";
+import type { Capabilities, Value, Selection } from "../src/protocol";
 
 function publish(s: Session, id: number, timestamp: bigint, values: Value[], arrivedAt = 100) {
   const sub = s.active.get(id)!, bundle = sub.request.bundles.findIndex(b => b.length > 0), header = Buffer.alloc(sub.request.sequenceNumberFormat === null ? 20 : 25), payload: Buffer[] = [];
@@ -21,7 +21,11 @@ function publish(s: Session, id: number, timestamp: bigint, values: Value[], arr
   });
   assert.ok(s.tracking(Buffer.concat([header, ...(count ? [Buffer.from([booleans])] : []), ...payload]), arrivedAt, sub.request.delivery));
 }
-function setup() {
+function replaceBundles(s: Session, id: number, bundles: Selection[][]) {
+  s.request({ ...s.active.get(id)!.request, bundles });
+  s.receive({ tag: 5, id });
+}
+function setup(configure?: (c: Capabilities) => void, extraLive: Value[] = []) {
   const c: Capabilities = { groups: [60,60], descriptors: [
     {id:"root",kind:10,formats:[10],spaces:[2],group:0,position_valid_sample:4,orientation_valid_sample:5},
     {id:"child",kind:10,formats:[10],spaces:[5],group:0},
@@ -32,14 +36,15 @@ function setup() {
     {id:"revision",kind:11,formats:[2],spaces:[],group:0,revision_of:1},
     {id:"rest-revision",kind:11,formats:[4],spaces:[],group:1,revision_of:1},
   ].map(d=>({name:d.id,description:"",...d})), skeletons:[{joints:[{parent:0,pose_sample:0,rest_pose_sample:2},{parent:0,pose_sample:1,rest_pose_sample:3}]}] };
+  configure?.(c);
   const s = new Session(); s.receive({tag:2,version:1}); s.receive({tag:3,capabilities:c});
   for (let group=0;group<2;group++) {
-    s.request({id:group,group,delivery:group+1,...timing(60),sequenceNumberFormat: null, bundles: [c.descriptors.flatMap((d,descriptor)=>d.group===group?[{descriptor,format:d.formats[0],space:d.spaces[0]??0}]:[])]});
-    if (group === 1) { const r=s.pending.get(group)!; r.bundles=[[],...r.bundles]; r.sequenceNumberFormat=2; }
+    const selected = c.descriptors.flatMap((d, descriptor) => d.group === group ? [{ descriptor, format: d.formats[0], space: d.spaces[0] ?? 0 }] : []);
+    s.request({ id: group, group, delivery: group+1, ...timing(60), sequenceNumberFormat: group ? 2 : null, bundles: group ? [[], selected] : [selected] });
     s.receive({tag:5,id:group});
   }
   publish(s,1,1n,[[0,0,0,0,0,0,1],[2,0,0,0,0,0,1],257]);
-  publish(s,0,2n,[[1,2,3,0,0,Math.SQRT1_2,Math.SQRT1_2],[1,0,0,0,0,0,1],true,true,1]);
+  publish(s,0,2n,[[1,2,3,0,0,Math.SQRT1_2,Math.SQRT1_2],[1,0,0,0,0,0,1],true,true,1,...extraLive]);
   return s;
 }
 test("tracking loss is distinct from unselected tracking samples and never changes validity", () => {
@@ -66,7 +71,7 @@ test("tracking loss is distinct from unselected tracking samples and never chang
   assert.equal(spatialFrames(s, 101).body.active, false, "Tracked flags cannot make an invalid position visible");
   publish(s, 1, timestamp++, [pose, true, false, true, true]);
   assert.equal(spatialFrames(s, 101).body.poses[0].flags & 3, 2, "Orientation validity stays independent");
-  s.active.get(1)!.request.bundles[0].length = 3;
+  replaceBundles(s, 1, [s.active.get(1)!.request.bundles[0].slice(0, 3)]);
   publish(s, 1, timestamp++, [pose, true, true]);
   assert.equal(spatialFrames(s, 101).body.poses[0].tracked, undefined, "Unsubscribed flags are unknown");
   assert.ok(spatialFrames(setup(), 101, true).body.poses.every(p => p.tracked === undefined), "Rest poses do not report tracking loss");
@@ -122,11 +127,13 @@ test("a newer reliable snapshot wins over delayed live revision observations", (
 });
 test("Changed-value snapshots remain valid across unselected revision changes", () => {
   const s = setup(), rest = s.active.get(1)!;
-  rest.request.bundles[1].pop(); rest.packet!.bundles[1]!.pop();
+  const retained = rest.packet!.bundles[1]!.slice(0, -1);
+  replaceBundles(s, 1, [[], rest.request.bundles[1].slice(0, -1)]);
+  publish(s, 1, 1n, retained);
   assert.equal(spatialFrames(s,101,true).body.active,true);
   publish(s,0,3n,[...s.active.get(0)!.packet!.bundles[0]!.slice(0,-1),2],200);
   assert.equal(spatialFrames(s,201,true).body.active,true, "No selected value changed, so no new snapshot is owed");
-  publish(s,1,4n,rest.packet!.bundles[1]!,202);
+  publish(s,1,4n,retained,202);
   assert.equal(spatialFrames(s,60_000,true).body.active,true);
 });
 test("rest definitions persist independently of transport choice", () => {
@@ -172,15 +179,14 @@ test("confidence summaries honor arbitrary-id validity companions without confus
   const ordinary=make(false,false);publish(ordinary,1,1n,[pose,0]);assert.equal(spatialFrames(ordinary,101).confidence,0);
   // A stale separately selected companion cannot validate a fresh numerical confidence.
   const r=s.active.get(1)!.request;s.request({...r,id:2,sequenceNumberFormat: null, bundles: [[r.bundles[0][2]]]});s.receive({tag:5,id:2});
-  publish(s,2,3n,[true],100);s.active.get(1)!.request.bundles[0].pop();
+  publish(s,2,3n,[true],100);replaceBundles(s, 1, [r.bundles[0].slice(0, -1)]);
   publish(s,1,4n,[pose,0],1000);assert.equal(spatialFrames(s,1001).confidence,undefined);
   publish(s,2,3n,[true],1002);assert.equal(spatialFrames(s,1003).confidence,undefined,"Fresh older status cannot validate a newer confidence");
   publish(s,2,5n,[true],1004);assert.equal(spatialFrames(s,1005).confidence,undefined,"Newer status cannot validate an older confidence");
   publish(s,1,5n,[pose,0],1006);assert.equal(spatialFrames(s,1007).confidence,0,"Separate subscriptions may join the same acquisition");
 });
 
-function metaSetup() {
-  const s = setup(), c = structuredClone(s.capabilities!);
+function metaCatalog(c: Capabilities) {
   c.descriptors[0].id = "/body/FB/7";
   c.descriptors[1].id = "/body/FB/6";
   // Advertised indices deliberately differ from asset IDs and descriptor indices.
@@ -188,9 +194,8 @@ function metaSetup() {
     { parent: 1, pose_sample: 1, rest_pose_sample: 3 },
     { parent: 1, pose_sample: 0, rest_pose_sample: 2 },
   ];
-  s.capabilities = c;
-  return s;
 }
+function metaSetup() { return setup(metaCatalog); }
 test("body mesh maps advertised Meta identities and resolves independent rest/live frames", () => {
   const s = metaSetup(), live = spatialFrames(s, 101), mesh = live.bodyMesh!;
   assert.deepEqual(mesh.skeleton.joints.map(j => [j.id, j.parent]), [[6, 7], [7, -1]]);
@@ -212,17 +217,12 @@ test("body mesh requires current rest calibration and rejects mixed or ambiguous
   s.stop(1); assert.equal(spatialFrames(s, 204).bodyMesh, undefined);
   s.retire(); assert.equal(spatialFrames(s, 205).bodyMesh, undefined);
 
-  const mixed = metaSetup();
-  mixed.capabilities!.descriptors[1].spaces = [3];
-  mixed.active.get(0)!.request.bundles[0][1].space = 3;
+  const mixed = setup(c => { metaCatalog(c); c.descriptors[1].spaces = [3]; });
   assert.equal(spatialFrames(mixed, 101).mixedSpaces, true);
   assert.equal(spatialFrames(mixed, 101).bodyMesh, undefined);
-  const mixedRest = metaSetup();
-  mixedRest.capabilities!.descriptors[3].spaces = [6];
-  mixedRest.active.get(1)!.request.bundles[1][1].space = 6;
+  const mixedRest = setup(c => { metaCatalog(c); c.descriptors[3].spaces = [6]; });
   assert.equal(spatialFrames(mixedRest, 101).bodyMesh, undefined);
-  const duplicate = metaSetup();
-  duplicate.capabilities!.skeletons.push(structuredClone(duplicate.capabilities!.skeletons[0]));
+  const duplicate = setup(c => { metaCatalog(c); c.skeletons.push(structuredClone(c.skeletons[0])); });
   assert.equal(spatialFrames(duplicate, 101).bodyMesh, undefined, "Never merge separate skeletons onto one skin");
 });
 
@@ -250,9 +250,11 @@ test("live skin requires positive revision agreement in both directions and afte
 test("live skin never guesses revisions from unselected companions or another acquisition", () => {
   for (const group of [0, 1]) {
     const s = metaSetup(), sub = s.active.get(group)!, bundle = group;
-    const revision = sub.request.bundles[bundle].pop()!;
-    const values = sub.packet!.bundles[bundle]!;
-    const version = values.pop()!;
+    const revision = sub.request.bundles[bundle].at(-1)!;
+    const initialValues = sub.packet!.bundles[bundle]!;
+    const values = initialValues.slice(0, -1), version = initialValues.at(-1)!;
+    replaceBundles(s, group, sub.request.bundles.map((b, i) => i === bundle ? b.slice(0, -1) : b));
+    publish(s, group, sub.packet!.timestamp, values);
     assert.equal(spatialFrames(s, 101).bodyMesh, undefined, `Unselected ${group === 0 ? "live" : "rest"} revision must hide skin`);
     assert.equal(spatialFrames(s, 101).body.active, true);
     // A separately selected revision must come from exactly its poses' acquisition.
@@ -315,15 +317,14 @@ test("gripper closure uses its own subscribed and active trigger acquisition", (
 });
 
 test("body-facing view cancels global yaw and translation for skeleton, mesh and controller", () => {
-  const s = metaSetup(), c = structuredClone(s.capabilities!);
-  c.descriptors[0].id = "/body/FB/10"; // left anatomical shoulder pivot
-  c.descriptors[1].id = "/body/FB/15"; // right; advertised first in this skeleton
-  c.descriptors[1].spaces = [2];
-  c.descriptors.push({ ...c.descriptors[1], id: "/user/hand/right/input/grip/pose" });
-  s.capabilities = c;
+  const s = setup(c => {
+    metaCatalog(c);
+    c.descriptors[0].id = "/body/FB/10";
+    c.descriptors[1].id = "/body/FB/15";
+    c.descriptors[1].spaces = [2];
+    c.descriptors.push({ ...c.descriptors[1], id: "/user/hand/right/input/grip/pose" });
+  }, [[0, 0, 0, 0, 0, 0, 1]]);
   const sub = s.active.get(0)!;
-  sub.request.bundles[0][1].space = 2;
-  sub.request.bundles[0].push({ descriptor: 8, format: 10, space: 2 });
   const relative = () => spatialFrames(s, 101, false, new Set(), true);
   const identity = [0, 0, 0, 1], turn = [0, Math.SQRT1_2, 0, Math.SQRT1_2], roll = [0, 0, Math.SQRT1_2, Math.SQRT1_2];
   // A +90° world yaw carries the anatomical right axis towards -Z.

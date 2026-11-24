@@ -9,9 +9,9 @@
   },
   "scripts": {
     "dev": "vite --host 127.0.0.1",
-    "build": "tsc --noEmit && vite build",
+    "build": "node tools/build-wasm.ts && tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1",
-    "test": "tsx --test tests/*.test.ts",
+    "test": "node tools/build-wasm.ts && tsx --test tests/*.test.ts",
     "test:browser": "node tests/components.mjs && node tests/browser.mjs",
     "build:body": "node tools/build-body-model.mjs"
   },

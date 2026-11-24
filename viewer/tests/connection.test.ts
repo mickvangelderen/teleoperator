@@ -1,10 +1,11 @@
+import { receive as receiveFixture, acknowledgments } from "./session-fixture";
 import { setClock } from "./clock-fixture";
-import { timing, NON_MAX } from "../src/protocol";
+import { timing, NON_MAX } from "./protocol-wire";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Connection, MAX_UNRELIABLE_BACKLOG } from "../src/connection";
-import { preferredFormat, subscribe } from "../src/protocol";
-import type { Capabilities } from "../src/protocol";
+import { preferredFormat, subscribe } from "./protocol-wire";
+import type { Capabilities } from "./protocol-wire";
 import { profiler } from "../src/performance";
 class Channel {
   onmessage?: (event: { data: ArrayBuffer }) => void;
@@ -30,7 +31,7 @@ class Peer {
 const caps = (): Capabilities => ({ skeletons: [], groups: [60], descriptors: [{id:"pose",name:"pose",description:"",kind:10,formats:[11],spaces:[2],group:0}] });
 function connection(c = caps()) {
   const connection = new Connection(() => {});
-  connection.session.receive({tag:2,version:1}); connection.session.receive({tag:3,capabilities:c}); connection.state.status = "Connected";
+  receiveFixture(connection.session, {tag:2,version:1}); receiveFixture(connection.session, {tag:3,capabilities:c}); connection.state.status = "Connected";
   return connection;
 }
 const request = {id:1,group:0,delivery: 1, ...timing(60),sequenceNumberFormat: null, bundles: [[{descriptor:0,format:11,space:2}]]};
@@ -95,7 +96,7 @@ test("reliable send failures retire prepared subscription and unsubscription sta
       if(failure==="throw")Peer.latest.control.throwing=true;
       c.publish(request);assert.equal(c.state.status,"Error");assert.equal(c.state.session,undefined);assert.equal(c.session.capabilities,undefined);assert.equal(c.session.phase,"closed");assert.equal(c.session.pending.size,0);assert.equal(Peer.latest.closed,true);
     }
-    const c=connection();c.publish(request);c.session.receive({tag:5,id:1});Peer.latest.control.throwing=true;c.unsubscribe(1);
+    const c=connection();c.publish(request);receiveFixture(c.session, {tag:5,id:1});Peer.latest.control.throwing=true;c.unsubscribe(1);
     assert.equal(c.state.status,"Error");assert.equal(c.session.active.size,0);assert.equal(c.session.stopping.size,0);
   } finally {Object.assign(globalThis,{RTCPeerConnection:original});}
 });
@@ -122,9 +123,9 @@ test("freshness observers change during silence without disconnecting", async co
   const updates: string[] = [], c = new Connection(state => updates.push(state.freshness.status));
   try {
     await c.connect();
-    c.session.receive({ tag: 2, version: 1 }); c.session.receive({ tag: 3, capabilities: caps() });
+    receiveFixture(c.session, { tag: 2, version: 1 }); receiveFixture(c.session, { tag: 3, capabilities: caps() });
     Peer.latest.control.onmessage!({ data: Uint8Array.of(8,99,0,0,0,1,0,0,0,97).buffer });
-    c.session.receive({ tag: 5, id: 1 });
+    receiveFixture(c.session, { tag: 5, id: 1 });
     setClock(c.session, { offset: 0n, delay: 20_000_000n, at: now });
     const bytes = new Uint8Array(77), view = new DataView(bytes.buffer);
     bytes[0] = 9; view.setUint32(1, 1, true); view.setBigUint64(13, NON_MAX, true);
@@ -169,7 +170,7 @@ test("automatic updates encode display refresh rate and its changes without exce
     for (const maxRate of [200, 90]) {
       const c = connection({ ...caps(), groups: [maxRate] });
       try {
-        c.publish(request, true); c.session.receive({ tag: 5, id: 1 });
+        c.publish(request, true); receiveFixture(c.session, { tag: 5, id: 1 });
         setClock(c.session, { offset: 1_000_000_000n, delay: 6_000_000n, at: 1000 });
         timingFrames(c, 1000, 20, 13, 10);
         assert.equal(decodeSchedule(updates().at(-1)!).interval, maxRate === 200 ? 10_000_000n : 11_111_112n);
@@ -192,7 +193,7 @@ test("automatic schedules encode bounded updates, preserve freshness, and follow
   context.mock.method(performance, "now", () => 1000);
   const c = connection();
   try {
-    c.publish(request, true); c.session.receive({ tag: 5, id: 1 });
+    c.publish(request, true); receiveFixture(c.session, { tag: 5, id: 1 });
     const sub = c.session.active.get(1)!, baseline = sub.freshness;
     timingFrames(c, 1000);
     assert.equal(updates().length, 0, "Missing clocks never produce guessed phase updates");
@@ -224,7 +225,7 @@ test("retained acquisitions and skipped slots do not advance the automatic publi
   const c = connection();
   try {
     c.publish(request, true);
-    c.session.receive({ tag: 5, id: 1 });
+    receiveFixture(c.session, { tag: 5, id: 1 });
     setClock(c.session, { offset: 0n, delay: 2_000_000n, at: 1000 });
     timingFrames(c, 1000, 0);
     const initial = decodeSchedule(updates().at(-1)!);
@@ -258,7 +259,7 @@ test("manual timing remains untouched and pending replacements cannot receive up
   const c = connection();
   try {
     setClock(c.session, { offset: 1_000_000_000n, delay: 10_000_000n, at: 1000 });
-    c.publish(request); c.session.receive({ tag: 5, id: 1 });
+    c.publish(request); receiveFixture(c.session, { tag: 5, id: 1 });
     timingFrames(c, 1000);
     assert.equal(updates().length, 0, "Explicit schedules remain manual");
     c.publish({ ...request, ...timing(30) }, true, 1);
@@ -268,14 +269,14 @@ test("manual timing remains untouched and pending replacements cannot receive up
     timingFrames(c, 1216.6666667, 60);
     assert.equal(updates().length, before, "Do not race a replacement selection with schedule changes");
     const pending = [...c.session.pending.keys()][0];
-    c.session.receive({ tag: 6, id: pending, reason: "test rejection" });
+    receiveFixture(c.session, { tag: 6, id: pending, reason: "test rejection" });
     timingFrames(c, 1433.3333333, 60);
     assert.ok(updates().length > before, "Rejected replacement leaves old automatic subscription active");
     c.publish({ ...request, sequenceNumberFormat: 2, bundles: [[], ...request.bundles] }, true, 1);
     const onChangeCount = updates().length;
     timingFrames(c, 1650, 60, 100);
     assert.equal(updates().length, onChangeCount);
-    c.session.receive({ tag: 6, id: [...c.session.pending.keys()][0], reason: "test rejection" });
+    receiveFixture(c.session, { tag: 6, id: [...c.session.pending.keys()][0], reason: "test rejection" });
     c.publish({ ...request, ...timing(60, 1_000_000n, 7_000_000n) }, false, 1);
     assert.equal(c.isAutomatic(1), false);
     const manual = updates().length;
@@ -294,7 +295,7 @@ test("visibility interruptions require a new clock and observed frames before re
   context.mock.method(performance, "now", () => 1000);
   const c = connection();
   try {
-    c.publish(request, true); c.session.receive({ tag: 5, id: 1 });
+    c.publish(request, true); receiveFixture(c.session, { tag: 5, id: 1 });
     setClock(c.session, { offset: 1_000_000_000n, delay: 10_000_000n, at: 1000 });
     timingFrames(c, 1000);
     const before = updates().length;
@@ -320,7 +321,7 @@ test("accepted and rejected replacements retain timing ownership only for live s
   const c = new Connection(() => {});
   try {
     await c.connect();
-    c.session.receive({ tag: 2, version: 1 }); c.session.receive({ tag: 3, capabilities: caps() });
+    receiveFixture(c.session, { tag: 2, version: 1 }); receiveFixture(c.session, { tag: 3, capabilities: caps() });
     const receive = (tag: number, id: number) => Peer.latest.control.onmessage!({ data: Uint8Array.of(tag, id, 0, 0, 0).buffer });
     Peer.latest.control.onmessage!({ data: Uint8Array.of(8, 99, 0, 0, 0, 1, 0, 0, 0, 97).buffer });
     receive(5, 1);
@@ -346,9 +347,9 @@ test("ACKs share a bounded unreliable backlog with probes and preserve replaceme
   const original=globalThis.RTCPeerConnection;Object.assign(globalThis,{RTCPeerConnection:Peer});
   const c=new Connection(()=>{});
   try {
-    await c.connect();c.session.receive({tag:2,version:1});c.session.receive({tag:3,capabilities:caps()});
+    await c.connect();receiveFixture(c.session, {tag:2,version:1});receiveFixture(c.session, {tag:3,capabilities:caps()});
     const request={id:77,group:0,delivery:1,...timing(60),sequenceNumberFormat:2 as const,bundles:[[],[{descriptor:0,format:11,space:2}]]};
-    c.session.request(request);c.session.receive({tag:5,id:77});
+    c.session.request(request);receiveFixture(c.session, {tag:5,id:77});
     const channel=Peer.latest.tracking;channel.accumulate=true;
     c.visibilityChanged(performance.now(),true);assert.equal(channel.sent[0][0],10);assert.equal(channel.bufferedAmount,5);
     const message=(sequence:number)=>{
@@ -360,9 +361,9 @@ test("ACKs share a bounded unreliable backlog with probes and preserve replaceme
     channel.bufferedAmount=MAX_UNRELIABLE_BACKLOG-8;message(3);assert.equal(channel.sent.length,4,"An ACK must fit within the bound");
     channel.bufferedAmount=0;message(4);assert.equal(channel.sent.length,5,"A later repeat repairs a dropped ACK after pressure clears");
     c.session.request(request);message(5);assert.equal(channel.sent.length,5,"Pending replacement suppresses ACKs");
-    c.session.receive({tag:6,id:77,reason:"Rejected"});message(6);assert.equal(channel.sent.length,6);
+    receiveFixture(c.session, {tag:6,id:77,reason:"Rejected"});message(6);assert.equal(channel.sent.length,6);
     assert.equal(new DataView(channel.sent.at(-1)!.buffer).getUint32(5,true),6,"No suppressed ACK is replayed");
-    assert.deepEqual(c.session.takeAcknowledgments(),[]);
+    assert.deepEqual(acknowledgments(c.session),[]);
   }finally{c.close();Object.assign(globalThis,{RTCPeerConnection:original});}
 });
 
@@ -375,7 +376,7 @@ test("same-group subscriptions have independent timing ownership and targeted re
   const c = new Connection(() => {});
   try {
     await c.connect();
-    c.session.receive({ tag: 2, version: 1 }); c.session.receive({ tag: 3, capabilities: caps() });
+    receiveFixture(c.session, { tag: 2, version: 1 }); receiveFixture(c.session, { tag: 3, capabilities: caps() });
     const receive = (tag: number, id: number) => Peer.latest.control.onmessage!({ data: Uint8Array.of(tag, id, 0, 0, 0).buffer });
     Peer.latest.control.onmessage!({ data: Uint8Array.of(8, 99, 0, 0, 0, 1, 0, 0, 0, 97).buffer });
     receive(5, 1);

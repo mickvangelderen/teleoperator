@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { Session } from "../src/session";
-import { acknowledge, sequencePosition, timing, NON_MAX, validateCapabilities } from "../src/protocol";
-import type { Request, Capabilities } from "../src/protocol";
+import { Session } from "./session-fixture";
+import { acknowledge, sequencePosition, timing, NON_MAX, validateCapabilities } from "./protocol-wire";
+import type { Request, Capabilities } from "./protocol-wire";
 import { currentValues, spatialFrames } from "../src/tracking-view";
 const spec = JSON.parse(readFileSync(new URL("../../protocol/testdata/specification-v1.json", import.meta.url), "utf8"));
 const wire = (hex: string) => new Uint8Array(Buffer.from(hex, "hex"));

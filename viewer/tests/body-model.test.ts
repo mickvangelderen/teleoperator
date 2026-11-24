@@ -5,7 +5,7 @@ import { Bone, Matrix4, Quaternion, SkinnedMesh, Vector3 } from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { BodyModel } from "../src/body-model";
 import type { Pose, PoseFrame, Skeleton } from "../src/body-model";
-import { Session } from "../src/session";
+import { Session } from "./session-fixture";
 import { NON_MAX, timing } from "../src/protocol";
 import type { Capabilities } from "../src/protocol";
 import { spatialFrames } from "../src/tracking-view";

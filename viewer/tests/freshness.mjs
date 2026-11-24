@@ -40,8 +40,9 @@ export async function checkFreshness(page, output) {
   await page.evaluate(async () => {
     const sessionUrl = performance.getEntriesByType("resource").find(e => new URL(e.name).pathname === "/src/session.ts")?.name ?? "/src/session.ts";
     const { Session } = await import(sessionUrl);
-    const original = Session.prototype.tracking, freshness = Session.prototype.freshness, changeSchedule = Session.prototype.changeSchedule;
-    window.restoreFreshnessTraffic = () => { Session.prototype.tracking = original; Session.prototype.freshness = freshness; Session.prototype.changeSchedule = changeSchedule; delete window.testFreshness; };
+    const { interceptPublications } = await import("/tests/session-fixture.ts");
+    const freshness = Session.prototype.freshness, changeSchedule = Session.prototype.changeSchedule;
+    window.restoreFreshnessTraffic = () => { restore(); Session.prototype.freshness = freshness; Session.prototype.changeSchedule = changeSchedule; delete window.testFreshness; };
     // Isolate delivery silence from cadence changes, which deliberately reset the baseline.
     Session.prototype.changeSchedule = function (id, schedule) {
       const current = this.active.get(id)?.request;
@@ -50,13 +51,15 @@ export async function checkFreshness(page, output) {
     Session.prototype.freshness = function (...args) { return window.testFreshness = freshness.apply(this, args); };
     // Deliver valid samples with a measured transport delay, then exercise
     // actual silence separately once the renderer has shown the late samples.
-    Session.prototype.tracking = function (bytes, ...args) {
+    let paused = false;
+    const restore = interceptPublications(Session.prototype, (_, bytes, at, deliver) => {
+      if (paused) return null;
       const delayed = Uint8Array.from(bytes);
       const view = new DataView(delayed.buffer);
-      view.setBigUint64(4, view.getBigUint64(4, true) - 180_000_000n, true);
-      return original.call(this, delayed, ...args);
-    };
-    window.pauseFreshnessTraffic = () => { Session.prototype.tracking = () => null; };
+      view.setBigUint64(5, view.getBigUint64(5, true) - 180_000_000n, true);
+      return deliver(delayed);
+    });
+    window.pauseFreshnessTraffic = () => { paused = true; };
   });
   try {
     await page.waitForFunction(() => document.querySelector("#freshness").dataset.status === "Late");

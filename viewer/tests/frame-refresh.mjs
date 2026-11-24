@@ -61,7 +61,8 @@ export async function checkMetricMedians(page) {
     const { SpatialView } = await import("/src/spatial.ts");
     const requestFrame = window.requestAnimationFrame, sampleAge = Session.prototype.sampleAge;
     const freshness = Session.prototype.freshness, latency = Session.prototype.latestNetworkLatency;
-    const tracking = Session.prototype.tracking, frameRate = SpatialView.prototype.frameRate;
+    const { interceptPublications } = await import("/tests/session-fixture.ts");
+    const frameRate = SpatialView.prototype.frameRate;
     const subscriptions = new Set();
     let estimate = 50, usedOldFrameTime = false;
     window.requestAnimationFrame = callback => requestFrame(time => callback(time - 250));
@@ -83,19 +84,19 @@ export async function checkMetricMedians(page) {
       }
       return result;
     };
-    Session.prototype.tracking = function (...args) {
-      const packet = tracking.apply(this, args);
+    const restore = interceptPublications(Session.prototype, (session, _, arrived, deliver) => {
+      const packet = deliver();
       if (packet) {
-        const sub = this.active.get(packet.id);
+        const sub = session.active.get(packet.id);
         if (sub.request.bundles[0].length > 0) {
           // This display fixture provides a represented instant for every group.
           packet.predictedFor ??= packet.timestamp;
-          sub.arrivals = Array(Math.max(0, estimate ?? 0)).fill(args[1]);
+          sub.arrivals = Array(Math.max(0, estimate ?? 0)).fill(arrived);
           subscriptions.add(sub);
         }
       }
       return packet;
-    };
+    });
     const read = () => Object.fromEntries(["sample-age", "freshness-age", "estimated-latency", "arrival-rate", "frame-rate", "freshness-delivery"].map(id => [id, document.getElementById(id).textContent]));
     const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
     try {
@@ -125,7 +126,7 @@ export async function checkMetricMedians(page) {
     } finally {
       window.requestAnimationFrame = requestFrame; Session.prototype.sampleAge = sampleAge;
       Session.prototype.freshness = freshness; Session.prototype.latestNetworkLatency = latency;
-      Session.prototype.tracking = tracking; SpatialView.prototype.frameRate = frameRate;
+      restore(); SpatialView.prototype.frameRate = frameRate;
       for (const sub of subscriptions) sub.arrivals.length = 0;
       const input = document.querySelector("#render-to-photon");
       input.value = "0"; input.dispatchEvent(new Event("input", { bubbles: true }));

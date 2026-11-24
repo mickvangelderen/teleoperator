@@ -45,16 +45,15 @@ export async function checkTrackingColors(page, output) {
   await page.evaluate(async () => {
     const sessionUrl = performance.getEntriesByType("resource").find(e => new URL(e.name).pathname === "/src/session.ts")?.name ?? "/src/session.ts";
     const { Session } = await import(sessionUrl);
-    const original = Session.prototype.tracking;
-    window.restoreTrackingColors = () => { Session.prototype.tracking = original; };
-    Session.prototype.tracking = function (...args) {
-      const packet = original.apply(this, args);
-      if (packet) this.active.get(packet.id).request.bundles[0].forEach((selection, i) => {
-        const descriptor = this.capabilities.descriptors[selection.descriptor];
+    const { interceptPublications } = await import("/tests/session-fixture.ts");
+    window.restoreTrackingColors = interceptPublications(Session.prototype, (session, _, at, deliver) => {
+      const packet = deliver();
+      if (packet) session.active.get(packet.id).request.bundles[0].forEach((selection, i) => {
+        const descriptor = session.capabilities.descriptors[selection.descriptor];
         if ([14, 15].includes(descriptor.kind) && /^\/body\/FB\/(\d+)\//.test(descriptor.id) && Number(descriptor.id.split("/")[3]) >= 35) packet.bundles[0][i] = false;
       });
       return packet;
-    };
+    });
   });
   try {
     await page.waitForFunction(() => window.trackingScene.latest[3]?.poses.some(p => p.tracked === false));
@@ -65,7 +64,7 @@ export async function checkTrackingColors(page, output) {
 
 async function checkStandalonePoses(page) {
   const states = await page.evaluate(async () => {
-    const { Session } = await import("/src/session.ts");
+    const { Session } = await import("/tests/session-fixture.ts");
     const { timing, NON_MAX } = await import("/src/protocol.ts");
     const { spatialFrames } = await import("/src/tracking-view.ts");
     const name = "/phone/input/grip/pose", view = window.trackingScene, previous = view.latest;

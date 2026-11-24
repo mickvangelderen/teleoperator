@@ -64,18 +64,19 @@ try {
     const { Connection } = await import("/src/connection.ts");
     const { timing } = await import("/src/protocol.ts");
     const { GroupMetrics } = await import("/src/group-metrics.ts");
+    const { receive, tracking } = await import("/tests/session-fixture.ts");
     const measure = GroupMetrics.prototype.update;
     GroupMetrics.prototype.update = function (...args) { return window.frameMetrics = measure.apply(this, args); };
     const connect = Connection.prototype.connect, close = Connection.prototype.close;
     Connection.prototype.connect = async function () {
       const session = this.session;
-      session.receive({ tag: 2, version: 1 });
-      session.receive({ tag: 3, capabilities: { groups: [200, 200, 200], skeletons: [], descriptors: [0, 1, 2].map(group => ({ id: `input-${group}`, name: `Input ${group}`, description: "", group, kind: 2, formats: [1], spaces: [] })) } });
+      receive(session, { tag: 2, version: 1 });
+      receive(session, { tag: 3, capabilities: { groups: [200, 200, 200], skeletons: [], descriptors: [0, 1, 2].map(group => ({ id: `input-${group}`, name: `Input ${group}`, description: "", group, kind: 2, formats: [1], spaces: [] })) } });
       session.clockEstimate = now => ({ offset: 0n, delay: 100000n, at: now });
       for (let group = 0; group < 3; group++) {
         const binding = [{ descriptor: group, format: 1, space: 0 }];
         session.request({ id: group + 1, group, delivery: 1, ...timing(60), sequenceNumberFormat: 2, bundles: group === 2 ? [[], binding] : [binding] });
-        session.receive({ tag: 5, id: group + 1 });
+        receive(session, { tag: 5, id: group + 1 });
       }
       let sequence = 0;
       const fixture = window.dashboardFixture = { session, ages: [20, 80], acquiredAges: [0, 0], missingTargets: [false, false], paused: false };
@@ -86,7 +87,7 @@ try {
           const bytes = new Uint8Array(25), view = new DataView(bytes.buffer);
           view.setUint32(0, group + 1, true); view.setBigUint64(4, BigInt(Math.round((now - fixture.acquiredAges[group]) * 1e6)), true);
           view.setBigUint64(12, fixture.missingTargets[group] ? 0xffffffffffffffffn : BigInt(Math.round((now - fixture.ages[group]) * 1e6)), true); view.setUint32(20, sequence, true); bytes[24] = 1;
-          session.tracking(bytes, now);
+          tracking(session, bytes, now);
           session.active.get(group + 1).arrivals = Array(group ? 20 : 60).fill(now);
         }
         sequence++;
@@ -142,6 +143,7 @@ try {
   await page.mouse.move(0, 0); await page.locator("header #connect").focus();
   const pulse = await page.evaluate(async () => {
     const { GroupMetrics } = await import("/src/group-metrics.ts");
+    const { receive, tracking } = await import("/tests/session-fixture.ts");
     const update = GroupMetrics.prototype.update, observed = [];
     GroupMetrics.prototype.update = function (session, now, photon) {
       const result = update.call(this, session, now, photon);

@@ -1,21 +1,56 @@
-import { decodeServer, MAX_SERVER_MESSAGE, counterDelta, counterKind, decodeTracking, offer, subscribe, unsubscribe, updateSchedule, validateRequest, validateTiming, publicationRate, NON_MAX, width, acknowledge, sequencePosition, changedOnly } from "./protocol";
-import type { Capabilities, Packet, Request, Timing, ServerMessage, Value } from "./protocol";
+import { Client } from "./wasm-client";
+import type { Capabilities as PeerCapabilities, Channel, ClientEvent, ReceivedBundle as PeerBundle, Request as PeerRequest, Value as PeerValue } from "./wasm-client";
+import { changedOnly, counterKind, publicationRate, width } from "./protocol";
+import type { Capabilities, Packet, Request, Timing, Value } from "./protocol";
 import { FreshnessBaseline, stalledAcquisition, summarizeFreshness } from "./freshness";
 import type { StreamFreshness } from "./freshness";
+import { BROWSER_CLOCK_PRECISION_NS, type ClockEstimate } from "./clock";
 
-import { SoftwareClock } from "./clock";
-type ReceivedPrediction = { packet: Packet; values: Value[]; arrivedAt: number; acquiredAtArrival: number };
-export type ReceivedBundle = ReceivedPrediction & { position: bigint; predictions: ReceivedPrediction[]; consumed?: ReceivedPrediction };
+type ReceivedPrediction = { packet: Packet; values: Value[]; arrivedAt: number; acquiredAtArrival: number; position: bigint };
+export type ReceivedBundle = ReceivedPrediction & { predictions: ReceivedPrediction[]; consumed?: ReceivedPrediction };
 export type Subscription = {
   request: Request; generation: number; packet?: Packet; arrivedAt?: number; acquiredAtArrival?: number;
-  bundles: (ReceivedBundle | undefined)[]; newestPosition?: bigint; version: number;
+  bundles: (ReceivedBundle | undefined)[]; version: number;
   counters: Map<number, bigint>; deltas: Map<number, bigint>;
   arrivals: number[]; packets: number; bytes: number;
   freshness: FreshnessBaseline;
   deliveryMs?: number;
 };
 export const selectedBundle = (s: Subscription, index: number) => s.bundles[index]?.consumed ?? s.bundles[index];
+const ns = (ms: number) => BigInt(Math.round(ms * 1e6));
+const ms = (ns: bigint) => Number(ns) / 1e6;
+const peerTiming = (t: Timing) => ({ interval: t.interval, phase: t.phase, prediction_offset: t.predictionOffset });
+const sequenceFormats = [null, "U16", "U32", "U64"] as const;
+
+function peerRequest(r: Request): PeerRequest {
+  return { ...peerTiming(r), id: r.id, group: r.group, channel: r.delivery as Channel,
+    sequence_number_format: sequenceFormats[r.sequenceNumberFormat ?? 0], bundles: r.bundles };
+}
+
+function catalog(c: PeerCapabilities): Capabilities {
+  const descriptors = c.descriptors.map(({ revision_of, ...descriptor }) => {
+    Object.freeze(descriptor.formats); Object.freeze(descriptor.spaces);
+    return Object.freeze(revision_of == null ? descriptor : { ...descriptor, revision_of });
+  });
+  const skeletons = c.skeletons.map(joints => {
+    for (const joint of joints) Object.freeze(joint);
+    Object.freeze(joints);
+    return Object.freeze({ joints });
+  });
+  Object.freeze(c.groups); Object.freeze(descriptors); Object.freeze(skeletons);
+  return Object.freeze({ groups: c.groups, descriptors, skeletons });
+}
+
+function displayValue(value: PeerValue, format: number): Value {
+  if ("Bit" in value) return value.Bit;
+  if ("Numbers" in value) return value.Numbers.length === 1 ? value.Numbers[0] : value.Numbers;
+  const integer = "Signed" in value ? value.Signed : value.Unsigned;
+  return format === 5 || format === 9 ? integer : Number(integer);
+}
+
+/** UI projection of one Rust protocol session; browser timestamps are milliseconds. */
 export class Session {
+  private readonly client = new Client(BROWSER_CLOCK_PRECISION_NS, 4);
   phase: "selection" | "capabilities" | "ready" | "closed" = "selection";
   capabilities?: Capabilities;
   readonly active = new Map<number, Subscription>();
@@ -23,38 +58,29 @@ export class Session {
   readonly stopping = new Set<number>();
   readonly outcomes = new Map<number, { status: "accepted" | "rejected" | "ended"; reason?: string }>();
   readonly revisions = new Map<number, { value: bigint; bits: number; timestamp: bigint; changedAt?: bigint }>();
-  private nextGeneration = 1; // Local metric identity; never transmitted.
+  private nextGeneration = 1;
   private nextId = 1;
   detail = "Negotiating connection…";
   discarded = 0;
   consumptionTime?: bigint;
-  private nextClock = 0;
-  private readonly clockRequests = new Map<number, { sent: bigint; at: number }>();
-  private softwareClock = new SoftwareClock();
-  private acknowledgments: { id: number; bytes: Uint8Array }[] = [];
   private clockObservations: { delay: bigint; at: number }[] = [];
-  start() { return offer(); }
+  start() { this.client.command("Start"); }
   retire() {
+    if (this.phase === "closed") return;
+    this.client.free();
     this.phase = "closed"; this.capabilities = undefined;
-    this.active.clear(); this.pending.clear(); this.stopping.clear(); this.outcomes.clear();
-    this.revisions.clear();
-    this.clockRequests.clear(); this.clockObservations = [];
-    this.softwareClock = new SoftwareClock(); this.acknowledgments = []; this.consumptionTime = undefined;
+    this.active.clear(); this.pending.clear(); this.stopping.clear(); this.outcomes.clear(); this.revisions.clear();
+    this.clockObservations = []; this.consumptionTime = undefined;
   }
   request(request: Request) {
-    if (this.phase !== "ready" || !this.capabilities || this.pending.has(request.id) || this.stopping.has(request.id)) throw new Error("Subscription request is not currently allowed");
-    const r = { ...request, bundles: request.bundles.map(b => b.map(s => ({ ...s }))) };
-    validateRequest(this.capabilities, r);
-    this.outcomes.delete(r.id);
-    this.acknowledgments = this.acknowledgments.filter(a => a.id !== r.id);
-    this.pending.set(r.id, r); return subscribe(r);
+    this.client.command({ Subscribe: peerRequest(request) });
+    this.outcomes.delete(request.id);
+    this.pending.set(request.id, { ...request, bundles: request.bundles.map(b => b.map(s => ({ ...s }))) });
   }
   stop(id: number) {
-    const active = this.active.get(id);
-    if (!active || this.pending.has(id) || this.stopping.has(id)) throw new Error("No accepted subscription available to stop");
+    if (!this.active.has(id)) throw new Error("No accepted subscription available to stop");
+    this.client.command({ Unsubscribe: { id } });
     this.stopping.add(id); this.active.delete(id);
-    this.acknowledgments = this.acknowledgments.filter(a => a.id !== id);
-    return unsubscribe(id);
   }
   allocateId() {
     while (this.active.has(this.nextId) || this.pending.has(this.nextId) || this.stopping.has(this.nextId)) this.nextId++;
@@ -62,74 +88,64 @@ export class Session {
     return this.nextId++;
   }
   changeSchedule(id: number, timing: Timing) {
-    const sub = this.active.get(id);
-    if (!sub || this.pending.has(id) || this.stopping.has(id)) throw new Error("No accepted subscription available to update");
-    validateTiming(timing);
-    const bytes = updateSchedule(id, timing);
+    this.client.command({ UpdateSchedule: { id, timing: peerTiming(timing) } });
+    const sub = this.active.get(id)!;
     if (sub.request.interval !== timing.interval) sub.freshness = new FreshnessBaseline();
     Object.assign(sub.request, { interval: timing.interval, phase: timing.phase, predictionOffset: timing.predictionOffset });
-    return bytes;
   }
-  takeAcknowledgments() { const ready = this.acknowledgments; this.acknowledgments = []; return ready.map(a => a.bytes); }
-  control(bytes: Uint8Array, arrivedAt = performance.now(), consumerClock?: () => number) {
-    // Publications have discard semantics even before discovery and on Reliable.
-    if (bytes[0] === 9) return this.tracking(bytes.subarray(1), arrivedAt, 2, consumerClock);
-    this.receive(decodeServer(bytes)); return null;
-  }
-  // Every caller requests a mapping at its own monotonic time; no shared snapshot is mutated.
-  clockEstimate(now: number) { return this.softwareClock.estimate(now); }
+  requestProbe() { this.client.command("Probe"); }
+  nextSendSize() { return this.client.nextSendSize(); }
+  prepare(now: number) { return this.client.prepare(ns(now)); }
+  submitted(token: bigint, accepted: boolean) { this.client.submitted(token, accepted); }
 
-  requestClock(now: number) {
-    if (!["capabilities", "ready"].includes(this.phase) || this.nextClock > 0xffffffff) return undefined;
-    const sent = this.softwareClock.capture(now);
-    for (const [id, request] of this.clockRequests) if (now - request.at > 10_000) this.clockRequests.delete(id);
-    if (this.clockRequests.size >= 16) return undefined;
-    const id = this.nextClock++, bytes = new Uint8Array(5);
-    bytes[0] = 10; new DataView(bytes.buffer).setUint32(1, id, true);
-    this.clockRequests.set(id, { sent, at: now }); return bytes;
+  control(bytes: Uint8Array, arrivedAt = performance.now(), consumerClock?: () => number) {
+    return this.accept(2, bytes, arrivedAt, consumerClock);
   }
-  unreliable(bytes: Uint8Array, arrivedAt: number, consumerClock?: () => number): Packet | null {
-    if (!["capabilities", "ready"].includes(this.phase) || bytes.length > MAX_SERVER_MESSAGE) { this.discarded++; return null; }
-    if (bytes[0] === 9) return this.tracking(bytes.subarray(1), arrivedAt, 1, consumerClock);
-    if (bytes[0] !== 11 || bytes.length !== 21) { this.discarded++; return null; }
-    const t4 = this.softwareClock.capture(arrivedAt);
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), id = view.getUint32(1, true);
-    const request = this.clockRequests.get(id), t2 = view.getBigUint64(5, true), t3 = view.getBigUint64(13, true);
-    if (!request || t2 === NON_MAX || t3 === NON_MAX || t3 < t2 || arrivedAt < request.at || arrivedAt - request.at > 10_000) { this.discarded++; return null; }
-    this.clockRequests.delete(id);
-    const result = this.softwareClock.observe(request.sent, t2, t3, t4, arrivedAt);
-    this.clockObservations = this.clockObservations.filter(o => arrivedAt - o.at <= 30_000).slice(-127);
-    this.clockObservations.push(result.observation);
-    if (result.alignedNow || result.reinitialized) {
-      this.clockRequests.clear();
-      if (result.reinitialized) {
-        for (const sub of this.active.values()) {
-          sub.deliveryMs = undefined;
-          sub.freshness = new FreshnessBaseline();
-        }
-      }
+  unreliable(bytes: Uint8Array, arrivedAt: number, consumerClock?: () => number) {
+    return this.accept(1, bytes, arrivedAt, consumerClock);
+  }
+  private accept(channel: Channel, bytes: Uint8Array, arrivedAt: number, consumerClock?: () => number) {
+    const result = this.client.receiveMessage(channel, bytes, ns(arrivedAt));
+    if (result === "discarded") { this.discarded++; return null; }
+    if (typeof result === "object") {
+      const sub = this.active.get(result.publication)!;
+      sub.packets++; sub.bytes += bytes.length - 1; sub.arrivals.push(arrivedAt);
+      while (sub.arrivals[0] < arrivedAt - 1000) sub.arrivals.shift();
+      sub.deltas.clear();
     }
-    return null;
+    let packet: Packet | null = null;
+    for (const event of this.client.poll()) {
+      if ("Publication" in event) {
+        const { id, bundles } = event.Publication;
+        packet = this.publish(this.active.get(id)!, bundles, arrivedAt, consumerClock);
+      } else this.project(event);
+    }
+    return packet;
+  }
+  clockEstimate(now: number): ClockEstimate | undefined {
+    if (this.phase === "closed") return;
+    const c = this.client.clockEstimate(ns(now));
+    if (c) return { offset: c.offset_ns, delay: c.delay_ns, at: ms(c.observed_at) };
   }
   sampleAge(timestamp: bigint, now: number, renderToPhotonMs = 0) {
     const clock = this.clockEstimate(now);
     if (!clock || now < clock.at || now - clock.at > 30_000) return undefined;
-    return Number(BigInt(Math.round(now * 1e6)) + clock.offset - timestamp) / 1e6 + renderToPhotonMs;
+    return ms(ns(now) + clock.offset - timestamp) + renderToPhotonMs;
   }
   consume(now: number, offsetMs = 0) {
     const clock = this.clockEstimate(now);
     const target = clock && now >= clock.at && now - clock.at <= 30_000
-      ? BigInt(Math.round((now + offsetMs) * 1e6)) + clock.offset : undefined;
+      ? ns(now + offsetMs) + clock.offset : undefined;
     this.consumptionTime = target;
-    for (const s of this.active.values()) for (const b of s.bundles) {
-      if (!b) continue;
-      b.consumed = undefined;
-      if (target === undefined || !b.predictions.length) continue;
-      const distance = (p: ReceivedPrediction) => { const d = p.packet.predictedFor! - target; return d < 0n ? -d : d; };
-      let best = b.predictions[0];
-      for (const p of b.predictions) if (distance(p) < distance(best) || (distance(p) === distance(best) && p.packet.timestamp > best.packet.timestamp)) best = p;
-      b.consumed = best;
-      b.predictions = b.predictions.filter(p => p === best || p.packet.predictedFor! >= target);
+    for (const sub of this.active.values()) {
+      if (!sub.bundles.some(b => b && b.predictions.length > 1)) continue;
+      const keys = this.client.selectedKeys(sub.request.id, target !== undefined && target >= 0n && target < 0xffffffffffffffffn ? target : null);
+      sub.bundles.forEach((bundle, index) => {
+        const key = keys[index];
+        if (bundle) bundle.consumed = key && bundle.predictions.length > 1
+          ? bundle.predictions.findLast(p => p.position === key.position && ns(p.arrivedAt) === key.received_at && p.packet.predictedFor === key.predicted_for)
+          : undefined;
+      });
     }
   }
   // Policies can evaluate at their own control tick; freshness does not imply sample validity.
@@ -163,81 +179,66 @@ export class Session {
     const mid = Math.floor(delays.length / 2);
     return delays.length % 2 ? delays[mid] : (delays[mid - 1] + delays[mid]) / 2;
   }
-  receive(message: ServerMessage) {
-    if (this.phase === "closed") throw new Error("Session is closed");
-    if (this.phase === "selection") {
-      if (message.tag !== 2 || message.version !== 1) throw new Error("Server did not select offered protocol version 1");
-      this.phase = "capabilities"; this.detail = "Discovering device capabilities…"; return;
-    }
-    if (this.phase === "capabilities") {
-      if (message.tag !== 3) throw new Error("Expected capabilities after version selection");
-      this.capabilities = message.capabilities;
-      for (const d of this.capabilities.descriptors) { Object.freeze(d.formats); Object.freeze(d.spaces); Object.freeze(d); }
-      for (const skeleton of this.capabilities.skeletons) {
-        for (const joint of skeleton.joints) Object.freeze(joint);
-        Object.freeze(skeleton.joints); Object.freeze(skeleton);
+  private project(event: ClientEvent) {
+    if ("Negotiated" in event) {
+      this.phase = "capabilities"; this.detail = "Discovering device capabilities…";
+    } else if ("Capabilities" in event) {
+      this.capabilities = catalog(event.Capabilities);
+      this.phase = "ready"; this.detail = "Ready. Select samples to publish.";
+    } else if ("Accepted" in event) {
+      const { id } = event.Accepted, request = this.pending.get(id)!;
+      this.pending.delete(id); this.outcome(id, "accepted");
+      this.active.set(id, { request, bundles: request.bundles.map(() => undefined), version: 0, generation: this.nextGeneration++,
+        counters: new Map(), deltas: new Map(), arrivals: [], packets: 0, bytes: 0, freshness: new FreshnessBaseline() });
+      this.detail = `Subscription ${id} accepted`;
+    } else if ("Rejected" in event) {
+      const { id, reason } = event.Rejected;
+      this.pending.delete(id); this.outcome(id, "rejected", reason ?? undefined);
+      this.detail = `Subscription ${id} rejected${reason == null ? "" : ": " + reason}`;
+    } else if ("Ended" in event) {
+      const { id, reason } = event.Ended;
+      this.active.delete(id); this.stopping.delete(id); this.outcome(id, "ended", reason);
+      this.detail = `Subscription ${id} ended: ${reason}`;
+    } else if ("Clock" in event) {
+      const { observation, update } = event.Clock, at = ms(observation.received_at);
+      this.clockObservations = this.clockObservations.filter(o => at - o.at <= 30_000).slice(-127);
+      this.clockObservations.push({ delay: observation.delay_ns, at });
+      if (update === "OriginChanged") {
+        for (const sub of this.active.values()) {
+          sub.deliveryMs = undefined; sub.freshness = new FreshnessBaseline();
+          for (const b of sub.bundles) if (b) { b.predictions = []; b.consumed = undefined; }
+        }
       }
-      Object.freeze(this.capabilities.skeletons);
-      Object.freeze(this.capabilities.groups); Object.freeze(this.capabilities.descriptors); Object.freeze(this.capabilities);
-      this.phase = "ready"; this.detail = "Ready. Select samples to publish."; return;
-    }
-    switch (message.tag) {
-      case 5: {
-        const request = this.pending.get(message.id);
-        if (!request) throw new Error("Unexpected subscription acceptance");
-        this.pending.delete(message.id);
-        this.outcome(message.id, "accepted");
-        this.active.set(message.id, { request, bundles: request.bundles.map(() => undefined), version: 0, generation: this.nextGeneration++, counters: new Map(), deltas: new Map(), arrivals: [], packets: 0, bytes: 0, freshness: new FreshnessBaseline() });
-        this.detail = `Subscription ${message.id} accepted`; break;
-      }
-      case 6:
-        if (!this.pending.delete(message.id)) throw new Error("Unexpected subscription rejection");
-        this.outcome(message.id, "rejected", message.reason);
-        this.detail = `Subscription ${message.id} rejected${message.reason === undefined ? "" : `: ${message.reason}`}`; break;
-      case 8: {
-        this.active.delete(message.id); this.stopping.delete(message.id);
-        this.outcome(message.id, "ended", message.reason);
-        this.acknowledgments = this.acknowledgments.filter(a => a.id !== message.id);
-        this.detail = `Subscription ${message.id} ended: ${message.reason}`; break;
-      }
-      default: throw new Error("Server message in invalid session phase");
     }
   }
   private outcome(id: number, status: "accepted" | "rejected" | "ended", reason?: string) {
     this.outcomes.delete(id); this.outcomes.set(id, { status, reason });
     if (this.outcomes.size > 128) this.outcomes.delete(this.outcomes.keys().next().value!);
   }
-  tracking(bytes: Uint8Array, arrivedAt: number, delivery = 1, consumerClock?: () => number): Packet | null {
-    if (bytes.length < 20 || !this.capabilities || this.phase !== "ready") { this.discarded++; return null; }
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), active = this.active.get(view.getUint32(0, true));
-    if (!active || active.request.delivery !== delivery || (delivery === 1 && this.pending.has(active.request.id))) { this.discarded++; return null; }
-    let packet: Packet;
-    try { packet = decodeTracking(bytes, this.capabilities, active.request); }
-    catch { this.discarded++; return null; }
-    const format = active.request.sequenceNumberFormat;
-    const position = format === null ? packet.timestamp : sequencePosition(packet.sequenceNumber!, active.newestPosition, format);
-    if (position === null) { this.discarded++; return null; }
-    if (active.newestPosition === undefined || position > active.newestPosition) {
-      active.newestPosition = position;
-    }
-    if (format !== null && packet.bundles.some((b, i) => i > 0 && b !== null) && !this.pending.has(packet.id)) {
-      this.acknowledgments.push({ id: packet.id, bytes: acknowledge(packet.id, format, packet.sequenceNumber!) });
-      if (this.acknowledgments.length > 128) this.acknowledgments.shift();
-    }
-    active.deltas.clear();
-    let applied = false, newContinuous = false, flatIndex = 0;
-    packet.bundles.forEach((values, index) => {
-      const selections = active.request.bundles[index], previous = active.bundles[index];
-      const start = flatIndex; flatIndex += selections.length;
-      if (!values || (previous && (format === null ? position < previous.position : position <= previous.position))) return;
-      applied = true;
+  private publish(sub: Subscription, changes: PeerBundle[], arrivedAt: number, consumerClock?: () => number): Packet {
+    const first = changes[0];
+    const packet: Packet = { id: sub.request.id, timestamp: first.acquired_at, predictedFor: first.predicted_for,
+      sequenceNumber: first.sequence, bundles: sub.request.bundles.map(() => null) };
+    let newContinuous = false;
+    for (const change of changes) {
+      const index = Number(change.index), selections = sub.request.bundles[index], previous = sub.bundles[index];
+      const values = change.values.map((value, i) => displayValue(value, selections[i].format));
+      packet.bundles[index] = values;
       const acquired = !previous || packet.timestamp > previous.packet.timestamp;
-      const received = { packet, values, arrivedAt, acquiredAtArrival: acquired ? arrivedAt : previous!.acquiredAtArrival };
-      const predictions = packet.predictedFor !== null && packet.predictedFor > packet.timestamp
-        ? [...(previous?.predictions ?? []).filter(p => p.arrivedAt >= arrivedAt - 2000).slice(-255), received] : [];
-      active.bundles[index] = { ...received, position, predictions };
-      values.forEach((value, i) => {
-        const selection = selections[i], descriptor = this.capabilities!.descriptors[selection.descriptor], key = start + i;
+      const received = { packet, values, position: change.position, arrivedAt, acquiredAtArrival: acquired ? arrivedAt : previous.acquiredAtArrival };
+      // Retain the JS objects for Rust-selected prediction keys, so rendering needn't marshal joint values every frame.
+      const predicted = packet.predictedFor !== null && packet.predictedFor > packet.timestamp;
+      const predictions = predicted ? previous?.predictions ?? [] : [];
+      if (predicted) {
+        while (predictions.length && (predictions.length >= 256 || predictions[0].arrivedAt < arrivedAt - 2000)) predictions.shift();
+        predictions.push(received);
+      }
+      sub.bundles[index] = { ...received, predictions };
+      let flat = 0;
+      for (let i = 0; i < index; i++) flat += sub.request.bundles[i].length;
+      for (let i = 0; i < selections.length; i++) {
+        const selection = selections[i], descriptor = this.capabilities!.descriptors[selection.descriptor];
+        const value = values[i];
         if (descriptor.kind === 11) {
           const group = descriptor.revision_of!, old = this.revisions.get(group);
           if (!old || packet.timestamp >= old.timestamp) {
@@ -246,28 +247,23 @@ export class Session {
             this.revisions.set(group, { value: current, bits, timestamp: packet.timestamp, changedAt: changed ? packet.timestamp : old?.changedAt });
           }
         }
-        if (!counterKind(descriptor.kind)) return;
-        const current = BigInt(value as number | bigint), old = active.counters.get(key);
-        if (old !== undefined) active.deltas.set(key, counterDelta(current, old, selection.format));
-        active.counters.set(key, current);
-      });
-      if (index === 0 && acquired && selections.length) {
-        active.acquiredAtArrival = arrivedAt;
-        newContinuous = true;
+        if (counterKind(descriptor.kind)) {
+          sub.counters.set(flat + i, BigInt(value as number | bigint));
+          const delta = change.counter_deltas[i];
+          if (delta != null) sub.deltas.set(flat + i, delta);
+        }
       }
-    });
-    active.packets++; active.bytes += bytes.length; active.arrivals.push(arrivedAt);
-    while (active.arrivals[0] < arrivedAt - 1000) active.arrivals.shift();
-    if (!applied) return null;
-    if (!active.packet || packet.timestamp >= active.packet.timestamp) active.packet = packet;
-    active.arrivedAt = arrivedAt; active.version++;
+      if (index === 0 && acquired && selections.length) {
+        sub.acquiredAtArrival = arrivedAt; newContinuous = true;
+      }
+    }
+    if (!sub.packet || packet.timestamp >= sub.packet.timestamp) sub.packet = packet;
+    sub.arrivedAt = arrivedAt; sub.version++;
     if (newContinuous) {
-      // The decoded values have reached the viewer's sample store. A repeated
-      // publication or a later render cannot change this first delivery.
       const deliveredAt = consumerClock?.() ?? arrivedAt;
       const elapsed = this.sampleAge(packet.timestamp, deliveredAt);
-      active.deliveryMs = elapsed !== undefined && elapsed >= 0 ? elapsed : undefined;
-      active.freshness.observe(active.deliveryMs, deliveredAt, 1000 / publicationRate(active.request), Number(this.clockEstimate(deliveredAt)?.delay ?? 0n) / 2e6);
+      sub.deliveryMs = elapsed !== undefined && elapsed >= 0 ? elapsed : undefined;
+      sub.freshness.observe(sub.deliveryMs, deliveredAt, 1000 / publicationRate(sub.request), Number(this.clockEstimate(deliveredAt)?.delay ?? 0n) / 2e6);
     }
     return packet;
   }

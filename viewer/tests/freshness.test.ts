@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { GroupMetrics } from "../src/group-metrics";
 import { FreshnessBaseline } from "../src/freshness";
-import { Session } from "../src/session";
+import { Session } from "./session-fixture";
 
 function session(rate = 100, delivery = 1) {
   const s = new Session();

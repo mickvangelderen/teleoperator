@@ -2,7 +2,7 @@ import "../src/style.css";
 import "../src/performance-view.css";
 import { MetricDisplay } from "../src/ui/metric-display";
 import { SubscriptionEditor } from "../src/ui/subscription-editor";
-import { Session } from "../src/session";
+import { Session } from "./session-fixture";
 import { timing, preferredFormat } from "../src/protocol";
 import type { SubscriptionPort } from "../src/subscription-editor";
 import { MetricSummaryTable } from "../src/ui/metric-summary-table";

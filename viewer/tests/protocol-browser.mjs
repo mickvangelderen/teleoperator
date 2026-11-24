@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 
 export async function checkProtocol(page) {
   const results = await page.evaluate(async () => {
-    const { Session } = await import("/src/session.ts");
-    const { timing, decodeTracking } = await import("/src/protocol.ts");
+    const { Session } = await import("/tests/session-fixture.ts");
+    const { timing, decodeTracking } = await import("/tests/protocol-wire.ts");
     const session = new Session(), pc = new RTCPeerConnection({iceServers: []});
     const reliable = pc.createDataChannel("reliable", {ordered:true,protocol:"xrop"});
     const unreliable = pc.createDataChannel("unreliable", {ordered:false,maxRetransmits:0,protocol:"xrop"});

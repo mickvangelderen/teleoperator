@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Session } from "../src/session";
+import { Session } from "./session-fixture";
 import { timing, type Capabilities, type Request, type Value } from "../src/protocol";
 import { SubscriptionEditorModel, bindingGroups, bindingObservations, companionDescriptors, dirtySubscription, type SubscriptionPort } from "../src/subscription-editor";
 import type { PublishResult } from "../src/connection";

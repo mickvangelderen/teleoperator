@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { GroupMetrics } from "../src/group-metrics";
 import { groupLabel } from "../src/group-name";
-import { Session } from "../src/session";
+import { Session } from "./session-fixture";
 import type { Request, Packet } from "../src/protocol";
 import { timing } from "../src/protocol";
 import { setClock } from "./clock-fixture";

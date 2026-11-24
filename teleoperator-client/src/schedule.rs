@@ -70,6 +70,15 @@ impl DeliveryLead {
         self.accepted.map(|(_, delay)| delay)
     }
 
+    /// An early phase update responds only to a newly admitted delivery estimate.
+    pub fn missed_budget_since(&self, budget: u64, since: u64) -> bool {
+        let cutoff = self.changed.map_or(since, |(at, _)| since.max(at));
+        budget > 0
+            && self
+                .accepted
+                .is_some_and(|(at, delay)| at > cutoff && delay > budget)
+    }
+
     /// Publications carry no send timestamp. Measure slot-to-receipt only
     /// when independent acquisition, sequence and arrival bounds admit one
     /// slot. After eight unattributable arrivals, fall back to clock probes.
