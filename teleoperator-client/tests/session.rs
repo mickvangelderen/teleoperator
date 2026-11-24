@@ -1,0 +1,296 @@
+//! V1 replacement, publication ordering, clock boundary and error handling.
+use std::sync::Arc;
+use teleoperator_client::core::{
+    self as wire, Capabilities, Channel::*, Descriptor, Message, Request, SampleBinding,
+    SequenceNumberFormat, Value,
+};
+use teleoperator_client::{ClientEvent, ClientSession, Phase};
+
+fn send(s: &mut ClientSession, at: u64) -> Vec<u8> {
+    let frame = s.prepare_send(at).unwrap().unwrap();
+    s.complete_send(frame.token, true).unwrap();
+    frame.bytes
+}
+
+fn control(s: &mut ClientSession, msg: Message) {
+    s.receive(Reliable, &wire::encode(&msg), 10).unwrap();
+}
+
+fn ready() -> ClientSession {
+    let mut s = ClientSession::new(1000, 1).unwrap();
+    s.start().unwrap();
+    assert_eq!(send(&mut s, 0), wire::encode(&Message::Offer(vec![1])));
+    control(&mut s, Message::Selection(1));
+    let caps = Capabilities {
+        groups: vec![60.],
+        descriptors: vec![Descriptor {
+            id: "press-count".into(),
+            group: 0,
+            kind: 3,
+            formats: vec![2],
+            ..Default::default()
+        }],
+        skeletons: vec![],
+    };
+    control(&mut s, Message::Capabilities(Arc::new(caps)));
+    s
+}
+
+fn request(ch: u8) -> Request {
+    Request {
+        id: 1,
+        group: 0,
+        channel: ch,
+        interval: 20_000_000,
+        phase: 0,
+        prediction_offset: 0,
+        sequence_number_format: Some(SequenceNumberFormat::U16),
+        bundles: vec![
+            vec![],
+            vec![SampleBinding {
+                descriptor: 0,
+                format: 2,
+                space: 0,
+            }],
+        ],
+    }
+}
+
+fn packet(
+    s: &mut ClientSession,
+    ch: wire::Channel,
+    seq: u64,
+    timestamp: u64,
+    value: Option<u8>,
+    target: Option<u64>,
+) {
+    let bytes = value.map(|n| [n]);
+    let body = wire::publication_body(
+        1,
+        timestamp,
+        target,
+        Some(SequenceNumberFormat::U16),
+        Some(seq),
+        &[Some(&[]), bytes.as_ref().map(|b| b.as_slice())],
+    )
+    .unwrap();
+    s.receive(ch, &wire::encode(&Message::Publication(body)), timestamp)
+        .unwrap();
+}
+
+fn subscribe(s: &mut ClientSession, ch: wire::Channel) {
+    s.subscribe(request(ch as u8)).unwrap();
+    send(s, 12);
+    control(s, Message::Accepted { id: 1 });
+    while s.pop_event().is_some() {}
+}
+
+#[test]
+fn replacement_keeps_old_reliable_data_suppresses_acks_and_handles_separate_termination() {
+    let mut s = ready();
+    subscribe(&mut s, Reliable);
+    packet(&mut s, Reliable, 0, 100, Some(254), None);
+    assert_eq!(s.next_send(), Some(Unreliable));
+    s.subscribe(request(1)).unwrap();
+    assert_eq!(send(&mut s, 101)[0], 4);
+    packet(&mut s, Unreliable, 0, 101, Some(100), None);
+    packet(&mut s, Reliable, 1, 110, Some(1), None);
+    assert_eq!(s.next_send(), None);
+    let retained = s.selected(1, None).unwrap();
+    assert_eq!(retained[1].as_ref().unwrap().counter_deltas, vec![Some(3)]);
+    assert_eq!(retained[1].as_ref().unwrap().represented_age(115), None);
+    control(
+        &mut s,
+        Message::Rejected {
+            id: 1,
+            reason: Some("busy".into()),
+        },
+    );
+    assert_eq!(s.selected(1, None).unwrap(), retained);
+    packet(&mut s, Reliable, 1, 110, Some(1), None);
+    assert_eq!(
+        send(&mut s, 120),
+        wire::encode_acknowledgment(1, 1, SequenceNumberFormat::U16).unwrap()
+    );
+
+    s.subscribe(request(1)).unwrap();
+    send(&mut s, 130);
+    control(
+        &mut s,
+        Message::Ended {
+            id: 1,
+            reason: "group ended".into(),
+        },
+    );
+    assert!(s.selected(1, None).is_none() && s.pending_request(1).is_some());
+    control(&mut s, Message::Accepted { id: 1 });
+    packet(&mut s, Unreliable, 0, 140, Some(4), None);
+    assert_eq!(
+        s.selected(1, None).unwrap()[1]
+            .as_ref()
+            .unwrap()
+            .counter_deltas,
+        vec![None]
+    );
+}
+
+#[test]
+fn window_across_omissions_wrap_reordering_and_duplicate_acks() {
+    let mut s = ready();
+    subscribe(&mut s, Unreliable);
+    packet(&mut s, Unreliable, 65535, 100, Some(1), Some(200));
+    send(&mut s, 101);
+    packet(&mut s, Unreliable, 1, 110, None, Some(400));
+    let retained = s.selected(1, None).unwrap();
+    assert_eq!(retained[1].as_ref().unwrap().acquired_at, 100);
+    assert_eq!(retained[1].as_ref().unwrap().predicted_for, Some(200));
+    assert_eq!(retained[1].as_ref().unwrap().represented_age(195), Some(-5));
+    packet(&mut s, Unreliable, 0, 105, Some(3), Some(205));
+    let bundles = s.selected(1, None).unwrap();
+    assert_eq!(bundles[0].as_ref().unwrap().position, 65537);
+    assert_eq!(bundles[1].as_ref().unwrap().position, 65536);
+    assert_eq!(
+        send(&mut s, 115),
+        wire::encode_acknowledgment(1, 0, SequenceNumberFormat::U16).unwrap()
+    );
+    assert_eq!(
+        s.selected(1, Some(201)).unwrap()[1]
+            .as_ref()
+            .unwrap()
+            .values,
+        vec![Value::Unsigned(1)]
+    );
+    packet(&mut s, Unreliable, 32769, 120, Some(99), None);
+    assert_eq!(s.next_send(), None);
+    assert_eq!(s.selected(1, None).unwrap(), bundles);
+    packet(&mut s, Unreliable, 65535, 100, Some(1), Some(200));
+    assert_eq!(
+        send(&mut s, 125),
+        wire::encode_acknowledgment(1, 65535, SequenceNumberFormat::U16).unwrap()
+    );
+    s.update_schedule(1, 5, 0, 3).unwrap();
+    assert_eq!(s.selected(1, None).unwrap(), bundles);
+}
+
+#[test]
+fn probe_uses_actual_send_boundary_and_ignores_refusals_and_prealignment_requests() {
+    let mut s = ready();
+    s.tick(10).unwrap();
+    let failed = s.prepare_send(100).unwrap().unwrap();
+    s.complete_send(failed.token, false).unwrap();
+    s.request_probe().unwrap();
+    let bytes = send(&mut s, 100_000_000);
+    assert_eq!(wire::decode_clock_request(&bytes).unwrap(), 1);
+    s.request_probe().unwrap();
+    send(&mut s, 100_100_000);
+    for id in [0, 1, 2] {
+        let bytes = wire::try_clock_response(id, 1_106_000_000, 1_106_200_000).unwrap();
+        s.receive(Unreliable, &bytes, 112_200_000).unwrap();
+    }
+    let e = s.clock_estimate(112_200_000).unwrap();
+    assert_eq!((e.offset_ns, e.delay_ns), (1_000_000_000, 12_000_000));
+    let mut clocks = 0;
+    while let Some(event) = s.pop_event() {
+        if matches!(event, ClientEvent::Clock { .. }) {
+            clocks += 1;
+        }
+    }
+    assert_eq!(clocks, 1);
+    s.disconnect();
+    assert!(s.clock_estimate(200_000_000).is_none());
+}
+
+#[test]
+fn malformed_publications_discard_but_wrong_reliable_control_ends_the_connection() {
+    let mut s = ready();
+    subscribe(&mut s, Reliable);
+    s.receive(Reliable, &[9, 1], 55).unwrap();
+    s.receive(Unreliable, &[1], 55).unwrap();
+    assert_eq!(s.phase(), Phase::Ready);
+    packet(&mut s, Unreliable, 0, 55, Some(2), None);
+    assert!(s.selected(1, None).unwrap().iter().all(Option::is_none));
+    assert!(s.receive(Reliable, &[10, 1, 0, 0, 0], 55).is_err());
+    assert_eq!(s.phase(), Phase::Closed);
+}
+
+// Host policy: event backpressure refuses an input before accepting any portion
+// of it. A snapshot-only consumer can avoid publication notifications entirely.
+#[test]
+fn full_event_queue_preserves_control_and_allows_retry_after_drain() {
+    let mut s = ready();
+    while s.pop_event().is_some() {}
+    s.event_limit = 1;
+    s.subscribe(request(1)).unwrap();
+    send(&mut s, 12);
+    control(&mut s, Message::Accepted { id: 1 });
+    let end = wire::encode(&Message::Ended {
+        id: 1,
+        reason: "gone".into(),
+    });
+    assert!(s.receive(Reliable, &end, 15).is_err());
+    assert!(s.active_request(1).is_some());
+    assert!(matches!(
+        s.pop_event(),
+        Some(ClientEvent::Accepted { id: 1 })
+    ));
+    s.receive(Reliable, &end, 15).unwrap();
+    assert!(matches!(
+        s.pop_event(),
+        Some(ClientEvent::Ended { id: 1, .. })
+    ));
+
+    subscribe(&mut s, Unreliable);
+    s.publication_events = false;
+    for i in 0..1000 {
+        packet(&mut s, Unreliable, i, i, Some(1), None);
+    }
+    assert!(s.pop_event().is_none());
+    assert_eq!(
+        s.selected(1, None).unwrap()[1].as_ref().unwrap().sequence,
+        Some(999)
+    );
+}
+
+// Slot attribution resets at transport submission, while the learned minimum
+// survives a phase change. A refused update leaves the old schedule in force.
+#[test]
+fn schedule_update_preserves_delivery_lead_across_phase_edit_and_retry() {
+    use teleoperator_client::{ClientCommand, clock::ClockEstimate, schedule::DeliveryObservation};
+    let mut s = ready();
+    subscribe(&mut s, Unreliable);
+    let observe = |s: &mut ClientSession, t: u64| {
+        let at = t + 2_000_000;
+        s.command(ClientCommand::ObserveDelivery {
+            id: 1,
+            sample: DeliveryObservation {
+                acquired_at: t,
+                received_at: at,
+                clock: ClockEstimate {
+                    offset_ns: 0,
+                    delay_ns: 1_000_000,
+                    observed_at: at,
+                    rate: 0.,
+                },
+                upper_offset_ns: 0,
+                position: None,
+            },
+        })
+        .unwrap();
+        if let Some(ClientEvent::DeliveryLead { nanoseconds, .. }) = s.pop_event() {
+            nanoseconds
+        } else {
+            panic!("missing delivery sample")
+        }
+    };
+    for i in 0..8 {
+        assert!(observe(&mut s, i * 20_000_000).is_none());
+    }
+    assert_eq!(observe(&mut s, 160_000_000), Some(2_000_000));
+    s.update_schedule(1, 20_000_000, 1000, 0).unwrap();
+    let refused = s.prepare_send(161_000_000).unwrap().unwrap();
+    s.complete_send(refused.token, false).unwrap();
+    assert_eq!(s.active_request(1).unwrap().phase, 0);
+    send(&mut s, 200_000_000);
+    assert_eq!(s.active_request(1).unwrap().phase, 1000);
+    assert_eq!(observe(&mut s, 200_001_000), Some(2_000_000));
+}

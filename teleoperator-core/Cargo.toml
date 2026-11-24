@@ -1,0 +1,21 @@
+[package]
+name = "teleoperator-core"
+version = "0.1.0"
+edition = "2024"
+description = "Transport-independent Teleoperator v1 types and wire codec"
+
+[features]
+webrtc = ["dep:webrtc", "dep:rtc"]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# This upstream revision includes DCEP reliability negotiation. Using both packages
+# from one source also works when a downstream crate is the Cargo workspace root.
+webrtc = { git = "https://github.com/webrtc-rs/webrtc", rev = "059d63616db0c3299c42e8657529e6e9d4c627b2", optional = true }
+rtc = { git = "https://github.com/webrtc-rs/webrtc", rev = "059d63616db0c3299c42e8657529e6e9d4c627b2", optional = true }
+
+[dev-dependencies]
+serde_json = "1"

@@ -1,0 +1,17 @@
+[package]
+name = "teleoperator-client"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+webrtc = ["dep:async-trait", "dep:bytes", "dep:tokio", "teleoperator-core/webrtc"]
+
+[dependencies]
+teleoperator-core = { path = "../teleoperator-core", features = ["serde"] }
+serde = { version = "1", features = ["derive", "rc"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+async-trait = { version = "0.1", optional = true }
+bytes = { version = "1", optional = true }
+tokio = { version = "1", features = ["sync", "time", "macros", "rt"], optional = true }
