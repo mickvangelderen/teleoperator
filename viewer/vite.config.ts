@@ -10,7 +10,5 @@ export default defineConfig(({ mode, isPreview }) => {
   const target = operatorOrigin(env.XR_OPERATOR_URL || defaultOperatorAddress);
   return {
     plugins: [operatorProxy(target), recordingPlugin()],
-    server: { port: 5173, strictPort: true },
-    preview: { port: 4173, strictPort: true },
   };
 });
