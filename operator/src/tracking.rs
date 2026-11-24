@@ -764,7 +764,7 @@ mod tests {
             let catalog = crate::publication::Catalog::snapshot(&hub);
             let mut session = crate::protocol::Session::new(catalog.capabilities.clone());
             session
-                .handle(crate::protocol::Message::Offer(vec![1]), hub.now())
+                .handle(crate::protocol::Message::Offer(vec![1]), hub.now() as u64)
                 .unwrap();
             session
                 .handle(
@@ -782,7 +782,7 @@ mod tests {
                             space: 2,
                         }]],
                     }),
-                    hub.now(),
+                    hub.now() as u64,
                 )
                 .unwrap();
             let _lease = hub.subscribe(&session.active[&1], &catalog);
@@ -811,7 +811,10 @@ mod tests {
                 ..session.active[&1].request.clone()
             };
             session
-                .handle(crate::protocol::Message::Subscribe(request), hub.now())
+                .handle(
+                    crate::protocol::Message::Subscribe(request),
+                    hub.now() as u64,
+                )
                 .unwrap();
             let _cached = hub.subscribe(&session.active[&2], &catalog);
             assert!(
@@ -904,7 +907,9 @@ mod tests {
         hub.set_available(true);
         let rest_catalog = crate::publication::Catalog::snapshot(&hub);
         let mut rest_session = Session::new(rest_catalog.capabilities.clone());
-        rest_session.handle(Message::Offer(vec![1]), now).unwrap();
+        rest_session
+            .handle(Message::Offer(vec![1]), now as u64)
+            .unwrap();
         rest_session
             .handle(
                 Message::Subscribe(Request {
@@ -921,7 +926,7 @@ mod tests {
                         space: 5,
                     }]],
                 }),
-                now,
+                now as u64,
             )
             .unwrap();
         let _rest = hub.subscribe_at(&rest_session.active[&8], &rest_catalog, now);
