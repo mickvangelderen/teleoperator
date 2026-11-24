@@ -1,0 +1,22 @@
+[package]
+name = "teleoperator-bindings"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["c"]
+c = []
+wasm = ["dep:wasm-bindgen", "dep:serde-wasm-bindgen", "dep:js-sys"]
+
+[dependencies]
+teleoperator-core = { path = "../teleoperator-core", features = ["serde"] }
+teleoperator-client = { path = "../teleoperator-client" }
+teleoperator-server = { path = "../teleoperator-server" }
+serde = { version = "1", features = ["derive", "rc"] }
+wasm-bindgen = { version = "=0.2.130", optional = true }
+serde-wasm-bindgen = { version = "0.6", optional = true }
+js-sys = { version = "0.3", optional = true }

@@ -1,0 +1,10 @@
+language = "C"
+include_guard = "TELEOPERATOR_H"
+usize_is_size_t = true
+cpp_compat = true
+header = """/* Teleoperator v1. Serialize calls on a handle. Inputs are borrowed for one call.
+ * All pointer/length pairs must identify initialized, correctly aligned storage.
+ * A null pointer is valid for an empty slice. Status 0 means success, -1 means
+ * failure. Call tp_last_error on the same thread for its borrowed UTF-8 text.
+ * Output handles, prepared sends, and event batches each have a matching free.
+ * Views nested in sends or batches are valid until their owner is freed. */"""
