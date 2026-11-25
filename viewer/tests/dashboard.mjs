@@ -116,6 +116,8 @@ try {
   await page.locator("#miss-metric").focus();
   assert.equal(await page.locator("#miss-chart-tooltip").isVisible(), true);
   assert.match(await page.locator("#miss-chart-tooltip").textContent(), /last 60 s/);
+  assert.match(await page.locator("#miss-chart-tooltip").textContent(), /first frame at or after publication/);
+  assert.match(await page.locator("#miss-chart-tooltip").textContent(), /had not arrived by that frame/);
   assert.match(await page.locator("#miss-chart-tooltip").textContent(), /divides all misses by all expected updates/);
   assert.equal(await page.locator("#miss-chart-tooltip .group-value").count(), 2);
   assert.match(await page.locator("#sample-miss-rate").textContent(), /^\d+\.\d %$/);

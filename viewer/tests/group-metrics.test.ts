@@ -73,7 +73,7 @@ test("miss percentage pools observed subscription deadlines across groups at dif
 test("a fresh publication arriving just after every intended frame misses every deadline", () => {
   for (const jitter of [-0.1, 0.1]) for (const late of [false, true]) {
     const s = session(), metrics = new GroupMetrics();
-    subscribe(s, 1, 1); s.changeSchedule(1, timing(100));
+    subscribe(s, 1, 1); s.changeSchedule(1, timing(100), 0, 0n);
     const deliver = (deadline: number, at: number) => {
       const bytes = Buffer.alloc(21);
       bytes.writeUInt32LE(1); bytes.writeBigUInt64LE(ns(deadline - 1), 4); bytes.writeBigUInt64LE(NON_MAX, 12);
@@ -95,15 +95,51 @@ test("a fresh publication arriving just after every intended frame misses every 
   }
 });
 
+test("identical receipts yield the same auto miss rate for missing, misleading and varying prediction timing", () => {
+  // 50 Hz publication, 100 Hz consumption, with a 14 ms planned delivery lead.
+  // The third publication arrives immediately after its consuming frame.
+  for (const mode of ["missing", "misleading", "variable"] as const) {
+    const s = session(), metrics = new GroupMetrics(), sub = subscribe(s, 1, 1);
+    const rates = [];
+    s.changeSchedule(1, timing(50, 0n, ns(80)), 0, ns(14));
+    const deliver = (slot: number, at: number) => {
+      const bytes = Buffer.alloc(21);
+      const represented = mode === "missing" ? NON_MAX
+        : ns(mode === "misleading" ? slot + 120 : slot + (slot % 40 ? 60 : -12));
+      bytes.writeUInt32LE(1); bytes.writeBigUInt64LE(ns(slot - 2), 4); bytes.writeBigUInt64LE(represented, 12);
+      assert.ok(s.tracking(bytes, at));
+    };
+    for (let frame = 0; frame < 10; frame++) {
+      const now = 1004 + frame * 10;
+      if (mode === "variable") {
+        s.changeSchedule(1, timing(50, 0n, ns(frame % 2 ? 5 : 95)), now - 1, ns(14));
+      }
+      const due = frame % 2 === 1, slot = now - 14;
+      if (due && frame !== 5) deliver(slot, now - 0.2);
+      const photon = mode === "variable" && frame % 2 ? 35 : 0;
+      s.consume(now, photon);
+      const result = metrics.update(s, now, photon);
+      rates.push(result.missRate);
+      if (due && frame === 5) deliver(slot, now + 0.2);
+      if (mode === "misleading" && frame === 3) {
+        assert.equal(sub.bundles[0]?.packet.timestamp, ns(1018));
+        assert.equal(result.groups[0].age, 36, "An older prediction can be used while the new update is available");
+      }
+    }
+    assert.deepEqual(rates, [undefined, undefined, 0, 0, 0, 0, 100 / 3, 100 / 3, 25, 25], mode);
+    s.retire();
+  }
+});
+
 test("two acquisitions delivered between consumption frames can belong to adjacent publication slots", () => {
   const s = session(), metrics = new GroupMetrics(), sub = subscribe(s, 1, 1);
   const slot = 85_931_123_270n, interval = 9_991_667n;
-  s.changeSchedule(1, { interval, phase: slot % interval, predictionOffset: 3_767_132n });
+  s.changeSchedule(1, { interval, phase: slot % interval, predictionOffset: 180_000_000n }, 0, 3_767_132n);
   setClock(s, { at: 0, offset: 56_011_592_456n, delay: 3_886_319n });
   const frame = (now: number) => { s.consume(now); return metrics.update(s, now); };
   frame(29_916);
-  // Input publications and compute callbacks from the same device trace as
-  // the pose test. Both acquisitions independently round to the earlier slot.
+  // Input publications and compute callbacks from a paired device trace.
+  // Both acquisitions independently round to the earlier slot.
   const first = 85_920_852_153n, second = 85_925_624_914n;
   for (const [at, acquired] of [[29_916.1, first], [29_916.4, second]] as const) {
     const bytes = Buffer.alloc(21);
@@ -116,7 +152,7 @@ test("two acquisitions delivered between consumption frames can belong to adjace
   assert.equal(frame(29_943.5).missRate, 50, "The same acquisition is now one slot old");
 });
 
-test("overlapping subscriptions in a group pool their own deadlines and use the selected prediction", () => {
+test("overlapping subscriptions count arrivals even when an older value is selected", () => {
   const s = session(), metrics = new GroupMetrics(), slow = subscribe(s, 1, 0);
   s.changeSchedule(1, timing(50)); subscribe(s, 2, 0); s.changeSchedule(2, timing(100));
   sample(s, 1, 999, 1000); const old = slow.bundles[0]!;
@@ -128,8 +164,9 @@ test("overlapping subscriptions in a group pool their own deadlines and use the 
       slow.bundles[0]!.consumed = old;
     }
     s.consume(now); result = metrics.update(s, now);
+    if (now === 1020) assert.equal(result.groups[0].age, 21, "Age measures the older value actually used");
   }
-  assert.equal(result!.groups[0].missRate, 100 / 3, "The slow stream missed once; the fast stream hit both observed deadlines");
+  assert.equal(result!.groups[0].missRate, 0, "Both subscriptions had their due update available");
   assert.equal(result!.missRate, result!.groups[0].missRate);
 });
 

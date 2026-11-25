@@ -3,6 +3,7 @@ import { selectedBundle } from "./session";
 import type { Session, Subscription } from "./session";
 import { TwoSecondAverage } from "./statistics";
 import { staleBundle } from "./tracking-view";
+import { publicationSlot } from "./publication-slot";
 import { SampleMissWindow } from "./sample-misses";
 
 type History = { membership: string; arrival: TwoSecondAverage; lag: TwoSecondAverage; age: TwoSecondAverage };
@@ -36,8 +37,9 @@ export class GroupMetrics {
     }
     for (const group of this.histories.keys()) if (!subscriptions.has(group)) this.histories.delete(group);
     const groups: GroupMetric[] = [];
-    const displayDelay = BigInt(Math.round(renderToPhotonMs * 1e6));
-    const serverNow = session?.consumptionTime === undefined ? undefined : session.consumptionTime - displayDelay;
+    // consume() leaves consumptionTime unset when the frame has no valid clock.
+    const clock = session?.consumptionTime === undefined ? undefined : session.clockEstimate(now);
+    const serverNow = clock && BigInt(Math.round(now * 1e6)) + clock.offset;
     let totalMissed = 0, totalExpected = 0;
     for (const [group, members] of [...subscriptions].sort(([a], [b]) => a - b)) {
       members.sort((a, b) => a.request.id - b.request.id);
@@ -55,14 +57,15 @@ export class GroupMetrics {
       let missing = false, missingTarget = false;
       let missed = 0, expected = 0;
       if (continuous) for (const sub of timed) {
-        // Use the same prediction selection and stale cutoff as the frame's
-        // values. Reusing a current snapshot advances these intervals; an idle
-        // period after it stops being used must not masquerade as sample use.
-        const snapshot = staleBundle(sub, 0, now) ? undefined : selectedBundle(sub, 0);
         let missWindow = this.missWindows.get(sub);
         if (!missWindow) { missWindow = new SampleMissWindow(); this.missWindows.set(sub, missWindow); }
-        const counts = missWindow.update(now, serverNow, sub.request, snapshot, displayDelay);
+        const receipt = sub.bundles[0];
+        const available = receipt && receipt.arrivedAt <= now
+          ? publicationSlot(receipt.packet.timestamp, sub.request, receipt.previousAcquisition) : undefined;
+        const counts = missWindow.update(now, serverNow, sub.request, sub.computeLeadNs, available);
         missed += counts.missed; expected += counts.expected;
+        // Age and lag describe the value actually used to compute this frame.
+        const snapshot = staleBundle(sub, 0, now) ? undefined : selectedBundle(sub, 0);
         if (!snapshot) { missing = true; continue; }
         const packet = snapshot.packet;
         if (acquired === undefined || packet.timestamp < acquired) acquired = packet.timestamp;

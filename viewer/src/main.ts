@@ -119,7 +119,7 @@ const animate = (frameTime: number) => {
 let frame = requestAnimationFrame(animate);
 const performancePanel = mountPerformancePanel(element("performance"));
 const sampleAgeIndicator = mountSampleAge(element<MetricDisplay>("age-metric"));
-const missChart = mountSparkline(element("miss-metric"), "miss-chart", "Estimated percentage of expected updates missed over the last 60 s.\nEach continuous subscription is checked on the frame closest to its scheduled deadline. Frames between updates are skipped.\nA miss means the frame used an older update or had no usable sample. Publication slots are inferred from acquisition times and matching prediction targets.\nEach line shows one group. The headline divides all misses by all expected updates.");
+const missChart = mountSparkline(element("miss-metric"), "miss-chart", "Estimated percentage of expected updates missed over the last 60 s.\nAutomatic schedules use the frame closest to the planned delivery deadline. Without a planned deadline, the first frame at or after publication checks the latest due update. Frames between updates are skipped.\nA miss means the due update or a newer one had not arrived by that frame. Publication slots are estimated from acquisition times.\nEach line shows one group. The headline divides all misses by all expected updates.");
 const missGroups = mountGroupLegend(missChart.tooltip, "%", 1);
 const arrivalChart = mountSparkline(element("arrival-metric"), "arrival-chart", "Message arrivals per second by group.\nEach group shows its 2 s average. The headline averages the continuous dynamic groups equally.\nSolid: actual. Dashed: requested.");
 const arrivalGroups = mountGroupLegend(arrivalChart.tooltip, "Hz");
