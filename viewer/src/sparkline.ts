@@ -83,7 +83,7 @@ export function mountGroupLegend(container: HTMLElement, unit: string, precision
         const row = document.createElement("div"); row.className = "metric-group"; row.dataset.group = String(group.group);
         const label = document.createElement("span"); label.className = "group-label";
         label.style.setProperty("--group-color", groupColor(group.group));
-        const value = document.createElement("span"); value.className = "group-median";
+        const value = document.createElement("span"); value.className = "group-value";
         const note = document.createElement("span"); note.className = "group-note";
         row.append(label, value, note); legend.append(row);
         item = { row, label, value, note }; rows.set(group.group, item);

@@ -11,13 +11,13 @@ export async function checkSampleAge(page, output) {
   assert.equal(await page.locator(".metrics #status").count(), 0);
   assert.equal(await page.locator(".arrival-requested-line").count(), 3, "On-change groups have no requested cadence line");
   assert.equal(await page.locator(".metric").last().getAttribute("id"), "frame-metric");
-  assert.doesNotMatch(await page.locator(".metrics").innerText(), /median|rolling|one-way|Late above|Requested|\bFresh\b/);
+  assert.doesNotMatch(await page.locator(".metrics").innerText(), /average|rolling|one-way|Late above|Requested|\bFresh\b/);
   assert.equal(await page.locator("#delivery-status, #age-metric .status-dot, #requested-rate").count(), 0);
   assert.equal(await page.locator("#delivery-health-detail").isVisible(), false);
   await page.locator("#age-chart").hover();
   assert.equal(await page.locator("#delivery-health-detail").isVisible(), true);
-  assert.match(await page.locator("#age-chart-tooltip").textContent(), /2 s medians/);
-  assert.ok(await page.locator("#age-chart-tooltip .group-median").count() > 0);
+  assert.match(await page.locator("#age-chart-tooltip").textContent(), /2 s averages/);
+  assert.ok(await page.locator("#age-chart-tooltip .group-value").count() > 0);
   await page.locator("#arrival-chart").hover();
   assert.equal(await page.locator("#arrival-chart-tooltip").isVisible(), true);
   assert.match(await page.locator("#arrival-chart-tooltip").textContent(), /Solid.*Dashed/);

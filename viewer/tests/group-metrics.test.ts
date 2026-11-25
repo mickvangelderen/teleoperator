@@ -44,24 +44,25 @@ test("group summaries include inputs and give groups equal weight despite sample
   assert.ok(Math.abs(result.groups[0].requested! - 120) < 0.001, "Requested message rates sum within the group too");
 });
 
-test("headline is the mean of group medians, while raw traces retain staggered spikes", () => {
+test("headline is the mean of group averages, while raw traces retain staggered spikes", () => {
   const s = session(), metrics = new GroupMetrics(); subscribe(s, 1, 0); subscribe(s, 2, 1);
-  const values = [[0, 100], [100, 0], [100, 100]];
+  const values = [[0, 90], [90, 0], [90, 18]];
   let result;
-  values.forEach(([a, b], i) => {
+  for (const [i, [a, b]] of values.entries()) {
     const now = 1000 + i * 100;
     sample(s, 1, now - a, now); sample(s, 2, now - b, now);
     s.active.get(1)!.arrivals = Array(a).fill(now); s.active.get(2)!.arrivals = Array(b).fill(now);
     result = metrics.update(s, now);
     assert.deepEqual(result.groups.map(g => [g.lag, g.arrival]), [[a, a], [b, b]], "Graph inputs remain unsmoothed");
-  });
-  assert.equal(result!.lag, 100); assert.equal(result!.arrival, 100, "Median of the aggregate would incorrectly be 50");
+  }
+  assert.deepEqual(result!.groups.map(g => [g.averageLag, g.averageArrival]), [[60, 60], [36, 36]]);
+  assert.equal(result!.lag, 48); assert.equal(result!.arrival, 48);
   sample(s, 1, 1300, 1300); sample(s, 2, 1300, 1300);
   result = metrics.update(s, 3300);
   assert.equal(result.lag, undefined, "Stale snapshots cannot contribute a lag");
   assert.equal(result.arrival, 0, "Silence is zero arrivals, not a missing value");
   sample(s, 1, 3290, 3300); sample(s, 2, 3270, 3300);
-  result = metrics.update(s, 3300); assert.equal(result.lag, 20, "Missing data clears old median history");
+  result = metrics.update(s, 3300); assert.equal(result.lag, 20, "Missing data clears old average history");
 });
 
 test("rest and changed-only subscriptions retain arrival traces but never dilute continuous headlines", () => {
@@ -92,7 +93,7 @@ test("continuous and changed-only streams in one group contribute arrivals once 
   assert.equal(retainedOnly.groups[0].arrival, 10, "Changed-only arrivals remain visible after leaving the headline");
 });
 
-test("missing groups are excluded without hiding known medians or inventing timing", () => {
+test("missing groups are excluded without hiding known averages or inventing timing", () => {
   const s = session(), metrics = new GroupMetrics(); subscribe(s, 1, 0); subscribe(s, 2, 1);
   sample(s, 1, 980, 1000);
   let result = metrics.update(s, 1000);
@@ -124,19 +125,19 @@ test("consumed prediction timestamps and original acquisitions remain authoritat
 
 test("replacement, membership changes and disconnect reset only the affected group histories", () => {
   const s = session(), metrics = new GroupMetrics(); subscribe(s, 1, 0); subscribe(s, 2, 1);
-  for (let now = 1000; now <= 1100; now += 50) { sample(s, 1, now - 100, now); sample(s, 2, now - 40, now); metrics.update(s, now); }
+  sample(s, 1, 1000, 1100); sample(s, 2, 1060, 1100);
   const oldKey = metrics.update(s, 1100).groups[0].key;
   subscribe(s, 1, 0); sample(s, 1, 1190, 1200); sample(s, 2, 1200, 1200);
   let result = metrics.update(s, 1200);
-  assert.notEqual(result.groups[0].key, oldKey); assert.equal(result.lag, 25);
-  subscribe(s, 3, 0); result = metrics.update(s, 1200); assert.equal(result.lag, 40, "Missing member excludes its group, not other groups");
-  s.stop(3); result = metrics.update(s, 1200); assert.equal(result.groups[0].medianLag, 10);
+  assert.notEqual(result.groups[0].key, oldKey); assert.equal(result.lag, 15);
+  subscribe(s, 3, 0); result = metrics.update(s, 1200); assert.equal(result.lag, 40 / 3, "The available group retains its history when a member of another group is missing");
+  s.stop(3); result = metrics.update(s, 1200); assert.equal(result.groups[0].averageLag, 10);
   s.stop(1); assert.equal(metrics.update(s, 1200).groups.length, 1);
   s.retire(); assert.deepEqual(metrics.update(s, 1201), { groups: [], arrival: undefined, lag: undefined });
 });
 
 
-test("available group medians use arithmetic mean, including signed lags and zero", () => {
+test("available group averages use arithmetic mean, including signed lags and zero", () => {
   const s = session(true), metrics = new GroupMetrics();
   for (const group of [0, 1, 2]) subscribe(s, group + 1, group);
   sample(s, 1, 998, 1000); sample(s, 2, 997, 1000); sample(s, 3, 960, 1000);
@@ -199,7 +200,7 @@ test("both intervals use the selected prediction and conservatively retain each 
   const result = new GroupMetrics().update(s, 120, 5).groups[0];
   assert.equal(result.age, 20, "The selected older acquisition, not newest receipt, starts age");
   assert.equal(result.lag, 17, "Oldest represented time can come from another consumed subscription");
-  assert.equal(result.medianAge, 20);
+  assert.equal(result.averageAge, 20);
   assert.equal(first.bundles[0]!.packet.timestamp, ns(115), "Measuring does not rewrite acquisitions");
   assert.equal(used.packet.timestamp, ns(100));
 });

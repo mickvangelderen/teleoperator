@@ -16,7 +16,7 @@ import { SubscriptionEditor } from "./ui/subscription-editor";
 import { Recorder } from "./recording";
 import { setAttribute, setText } from "./dom";
 import { Visualization } from "./visualization";
-import { RollingRate, TwoSecondMedian } from "./statistics";
+import { RollingRate, TwoSecondAverage } from "./statistics";
 import { GroupMetrics } from "./group-metrics";
 import { groupLabel } from "./group-name";
 import { mountSampleAge } from "./sample-age-view";
@@ -83,8 +83,8 @@ let subscriptionEditor: SubscriptionEditor | undefined;
 let graphicsStatus = "Loading 3D view…";
 const setGraphicsStatus = (message: string) => { graphicsStatus = message; };
 const groupMetrics = new GroupMetrics();
-const latencyMedian = new TwoSecondMedian();
-const frameRateMedian = new TwoSecondMedian();
+const latencyAverage = new TwoSecondAverage();
+const frameRateAverage = new TwoSecondAverage();
 const nonSpatialFrames = new RollingRate();
 let renderToPhotonMs = 0;
 const animate = (frameTime: number) => {
@@ -118,11 +118,11 @@ const animate = (frameTime: number) => {
 let frame = requestAnimationFrame(animate);
 const performancePanel = mountPerformancePanel(element("performance"));
 const sampleAgeIndicator = mountSampleAge(element<MetricDisplay>("age-metric"));
-const arrivalChart = mountSparkline(element("arrival-metric"), "arrival-chart", "Message arrivals per second by group.\nHeadline: mean of 2 s group medians, continuous dynamic groups only.\nSolid: actual. Dashed: requested.");
+const arrivalChart = mountSparkline(element("arrival-metric"), "arrival-chart", "Message arrivals per second by group.\nEach group shows its 2 s average. The headline averages the continuous dynamic groups equally.\nSolid: actual. Dashed: requested.");
 const arrivalGroups = mountGroupLegend(arrivalChart.tooltip, "Hz");
-const latencyChart = mountSparkline(element("latency-metric"), "latency-chart", "Estimated one-way latency.\nHeadline: 2 s median.");
-const frameChart = mountSparkline(element("frame-metric"), "frame-chart", "Frames rendered per second.\nHeadline: 2 s median.");
-const lagChart = mountSparkline(element("lag-metric"), "lag-chart", "How far the time the sample represents falls behind the expected display time.\nExpected display time = frame computation time + render-to-photon delay.\nHeadline: mean of available 2 s group medians, equally weighted.\nUnavailable groups are excluded.\nMissing actual sample times stay unavailable. Negative means the sample represents a time ahead of expected display.");
+const latencyChart = mountSparkline(element("latency-metric"), "latency-chart", "Estimated one-way latency.\nThe headline shows a 2 s average.");
+const frameChart = mountSparkline(element("frame-metric"), "frame-chart", "Frames rendered per second.\nThe headline shows a 2 s average.");
+const lagChart = mountSparkline(element("lag-metric"), "lag-chart", "How far the time the sample represents falls behind the expected display time.\nExpected display time = frame computation time + render-to-photon delay.\nEach group shows its 2 s average. The headline averages the available groups equally.\nUnavailable groups are excluded.\nMissing actual sample times stay unavailable. Negative means the sample represents a time ahead of expected display.");
 const lagGroups = mountGroupLegend(lagChart.tooltip, "ms", 2);
 let metricSession: Session | undefined;
 void import("./spatial").then(({ SpatialView }) => {
@@ -137,7 +137,7 @@ function renderState(state: State, view: ReturnType<typeof spatialFrames>, now: 
   if (metricSession !== state.session) {
     metricSession = state.session;
     for (const chart of [sampleAgeIndicator, arrivalChart, latencyChart, lagChart]) chart.reset();
-    latencyMedian.reset();
+    latencyAverage.reset();
   }
   text("graphics-status", graphicsStatus);
   setAttribute(element("graphics-status"), "hidden", graphicsStatus ? null : "");
@@ -173,21 +173,21 @@ function renderState(state: State, view: ReturnType<typeof spatialFrames>, now: 
   const metrics = groupMetrics.update(session, now, renderToPhotonMs);
   sampleAgeIndicator.update(metrics.groups, state.deliveryHealth, session?.capabilities);
   element<MetricDisplay>("arrival-metric").update(metrics.arrival);
-  arrivalGroups(metrics.groups.map(g => ({ ...g, label: groupLabel(session?.capabilities, g.group), value: g.medianArrival })));
+  arrivalGroups(metrics.groups.map(g => ({ ...g, label: groupLabel(session?.capabilities, g.group), value: g.averageArrival })));
   arrivalChart.update(metrics.groups.flatMap(group => [
     ...group.requested === undefined ? [] : [{ key: `${group.key}:requested`, value: group.requested, color: groupColor(group.group), dashed: true, className: "arrival-requested-line" }],
     { key: `${group.key}:actual`, value: group.arrival, color: groupColor(group.group), className: "arrival-actual-line" },
   ]), now);
   element<MetricDisplay>("lag-metric").update(metrics.lag);
   const lagMetrics = metrics.groups.filter(group => group.continuous);
-  lagGroups(lagMetrics.map(g => ({ ...g, label: groupLabel(session?.capabilities, g.group), value: g.medianLag })));
+  lagGroups(lagMetrics.map(g => ({ ...g, label: groupLabel(session?.capabilities, g.group), value: g.averageLag })));
   lagChart.update(lagMetrics.map(group => ({ key: group.key, value: group.lag, color: groupColor(group.group), peak: true })), now);
   const latency = session?.latestNetworkLatency(now);
-  const displayedLatency = latencyMedian.update(latency, now);
+  const displayedLatency = latencyAverage.update(latency, now);
   element<MetricDisplay>("latency-metric").update(displayedLatency);
   latencyChart.update([{ key: "probe", value: latency, color: neutralColor, peak: true }], now);
   const fps = workspace.dataset.view === "spatial" ? spatial?.frameRate(now) : nonSpatialFrames.rate(now);
-  const displayedFps = frameRateMedian.update(fps, now);
+  const displayedFps = frameRateAverage.update(fps, now);
   element<MetricDisplay>("frame-metric").update(displayedFps);
   frameChart.update([{ key: "frames", value: fps, color: neutralColor }], now);
   const source = view.space && view.space > 0 ? spaceNames[view.space] : undefined;

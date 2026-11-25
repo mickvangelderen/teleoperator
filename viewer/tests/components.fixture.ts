@@ -3,13 +3,14 @@ import "../src/performance-view.css";
 import { MetricDisplay } from "../src/ui/metric-display";
 import { SubscriptionEditor } from "../src/ui/subscription-editor";
 import { Session } from "./session-fixture";
-import { timing, preferredFormat } from "../src/protocol";
+import { timing, preferredFormat, NON_MAX } from "../src/protocol";
 import type { SubscriptionPort } from "../src/subscription-editor";
 import { MetricSummaryTable } from "../src/ui/metric-summary-table";
 import { TimeSeriesGraph } from "../src/ui/time-series-graph";
 import { panelHeader } from "../src/ui/panel";
 import { mountSampleAge } from "../src/sample-age-view";
-import { summarizeDeliveryHealth } from "../src/delivery-health";
+import { GroupMetrics } from "../src/group-metrics";
+import { setClock } from "./clock-fixture";
 import { mountSparkline, mountGroupLegend, groupColor } from "../src/sparkline";
 import type { Request, Capabilities } from "../src/protocol";
 
@@ -52,11 +53,33 @@ sampleAgeMetric.id = "age-example"; sampleAgeMetric.setAttribute("label", "SAMPL
 sampleAgeMetric.setAttribute("unit", "ms"); sampleAgeMetric.setAttribute("precision", "1");
 fixture.querySelector(".metrics")!.append(sampleAgeMetric);
 const age = mountSampleAge(sampleAgeMetric);
-for (const [atMs, ages] of [[1000, [10, 40, 30]], [1100, [20, 60, 50]]] as const) {
-  age.update([0, 1].map(group => ({ group, key: String(group), continuous: true, onChange: false, arrival: 60,
-    age: ages[group + 1], medianAge: group === 0 ? (atMs === 1000 ? 40 : 50) : (atMs === 1000 ? 30 : 40) })), summarizeDeliveryHealth(ages.map((deliveryMs, i) => ({ id: i, group: i === 2 ? 1 : 0, generation: i,
-    status: "Fresh", deliveryMs, thresholdMs: 100, intervalMs: 16 })), atMs), capabilities);
+const ageSession = new Session(), groupMetrics = new GroupMetrics();
+ageSession.receive({ tag: 2, version: 1 }); ageSession.receive({ tag: 3, capabilities });
+setClock(ageSession, { at: 0, offset: 0n, delay: 0n });
+for (const group of [0, 1]) {
+  const descriptor = capabilities.descriptors.findIndex(d => d.group === group && d.kind === 2);
+  ageSession.request({ id: group + 1, group, delivery: 1, ...timing(60), sequenceNumberFormat: null,
+    bundles: [[{ descriptor, format: 1, space: 0 }]] });
+  ageSession.receive({ tag: 5, id: group + 1 });
 }
+function ageFrame(now: number, acquisitions: (number | undefined)[]) {
+  acquisitions.forEach((acquired, group) => {
+    if (acquired === undefined) return; // This group reuses its last publication.
+    const bytes = new Uint8Array(21), view = new DataView(bytes.buffer);
+    view.setUint32(0, group + 1, true);
+    view.setBigUint64(4, BigInt(acquired) * 1_000_000n, true);
+    view.setBigUint64(12, NON_MAX, true);
+    bytes[20] = 1;
+    ageSession.tracking(bytes, now);
+  });
+  ageSession.consume(now);
+  age.update(groupMetrics.update(ageSession, now).groups, ageSession.deliveryHealth(now), capabilities);
+}
+ageFrame(1000, [994, 998]);
+ageFrame(1010, [undefined, undefined]);
+ageFrame(1040, [1038, undefined]);
+ageFrame(1044, [1040, 1042]);
+ageSession.retire();
 const requests: Request[] = [], session = new Session(), automatic = new Set<number>();
 session.receive({ tag: 2, version: 1 }); session.receive({ tag: 3, capabilities });
 capabilities.groups.forEach((_, group) => {

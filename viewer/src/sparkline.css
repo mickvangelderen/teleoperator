@@ -3,6 +3,6 @@
 .metric-chart path { fill: none; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 .metric-groups { display: grid; gap: 6px; font-size: var(--text-xs); line-height: 1.5; color: var(--text-muted); margin-top: var(--space-2); }
 .metric-group { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--space-3); }
-.group-median { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.group-value { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .group-note { grid-column: 1 / -1; }
 .group-note:empty { display: none; }

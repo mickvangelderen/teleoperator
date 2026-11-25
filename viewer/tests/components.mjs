@@ -45,7 +45,7 @@ try {
   assert.equal(await tooltip.locator('[data-group="1"] .group-note').textContent(), "Unavailable");
   await page.evaluate(() => {
     let tick = 0;
-    window.selectionNodes = [...document.querySelectorAll("#example-metric .metric-label, #example-metric strong, #example-chart-tooltip .group-label, #example-chart-tooltip .group-median")].map(node => [node, node.firstChild]);
+    window.selectionNodes = [...document.querySelectorAll("#example-metric .metric-label, #example-metric strong, #example-chart-tooltip .group-label, #example-chart-tooltip .group-value")].map(node => [node, node.firstChild]);
     window.selectionTimer = setInterval(() => {
       tick++; window.componentsFixture.metric.update(-3 - tick / 100);
       window.componentsFixture.legend([{ group: 0, label: "Body tracking", value: -3 - tick / 100 }, { group: 1 }]);
@@ -54,7 +54,7 @@ try {
   try {
     // Real mouse selections must survive refresh: assigning Text.data on the
     // same node would reset selection offsets even with stable element identity.
-    for (const selector of ["#example-metric .metric-label", '#example-chart-tooltip [data-group="0"] .group-label', '#example-chart-tooltip [data-group="0"] .group-median', "#example-metric strong"]) {
+    for (const selector of ["#example-metric .metric-label", '#example-chart-tooltip [data-group="0"] .group-label', '#example-chart-tooltip [data-group="0"] .group-value', "#example-metric strong"]) {
       await trigger.hover();
       const bounds = await page.locator(selector).evaluate(node => {
         const range = document.createRange(); range.selectNodeContents(node);
@@ -80,8 +80,8 @@ try {
   }
   await page.mouse.move(0, 0);
 
-  assert.deepEqual(await page.locator("#age-chart-tooltip .group-median").allTextContents(), ["50.0 ms", "40.0 ms"], "Sample age exposes per-group medians, using the worst member of each group");
-  assert.equal(await page.locator("#age-example strong").first().textContent(), "50.0 ms", "Sample age headline is the median of the oldest used sample");
+  assert.deepEqual(await page.locator("#age-chart-tooltip .group-value").allTextContents(), ["7.0 ms", "14.5 ms"], "Group ages average [6, 16, 2, 4] and [2, 12, 42, 2] ms across the same four frames");
+  assert.equal(await page.locator("#age-example strong").first().textContent(), "17.0 ms", "The oldest used ages of 6, 16, 42 and 4 ms each count once, including reused samples");
 
   // All native controls of a given density share typography, border and height.
   const controls = await page.evaluate(() => ["default", "compact"].map(size => {

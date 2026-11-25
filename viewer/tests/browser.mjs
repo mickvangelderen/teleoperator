@@ -3,7 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { isolateSyntheticBrowser } from "./synthetic-browser.mjs";
-import { checkMetricMedians, checkFrameRefresh, checkFrameRate } from "./frame-refresh.mjs";
+import { checkMetricAverages, checkFrameRefresh, checkFrameRate } from "./frame-refresh.mjs";
 import { checkSampleAge } from "./sample-age.mjs";
 import { checkProtocol } from "./protocol-browser.mjs";
 import { checkTrackingColors } from "./tracking-colors.mjs";
@@ -68,7 +68,7 @@ try {
   await page.waitForFunction(() => parseFloat(document.querySelector("#arrival-rate").textContent) > 40);
   await page.waitForFunction(() => document.querySelector("#estimated-latency").textContent.endsWith(" ms") && [...document.querySelectorAll("#lag-chart path")].some(path => path.getAttribute("d")?.includes("L")));
   assert.deepEqual(await page.locator("#lag-chart path").evaluateAll(paths => paths.map(path => path.getAttribute("d").includes("L"))), [true, false, true], "Synthetic poses/body have actual represented timestamps; input traces remain gaps");
-  assert.equal(await page.locator('#lag-chart-tooltip [data-group="1"] .group-median').textContent(), "—");
+  assert.equal(await page.locator('#lag-chart-tooltip [data-group="1"] .group-value').textContent(), "—");
   assert.equal(await page.locator("#age-metric .metric-label").textContent(), "SAMPLE AGE");
   assert.equal(await page.locator(".metric").filter({ has: page.locator("#sample-lag") }).locator(".metric-label").textContent(), "SAMPLE LAG");
   assert.equal(await page.locator(".metric").filter({ has: page.locator("#estimated-latency") }).locator(".metric-label").textContent(), "NETWORK LATENCY");
@@ -92,7 +92,7 @@ try {
   await checkFrameRefresh(page);
   await checkTrackingColors(page, output);
   await checkSampleAge(page, output);
-  await checkMetricMedians(page);
+  await checkMetricAverages(page);
   await checkXRVisualization(page);
   await checkEditor(page, output);
   // Individual selection still controls rendered geometry, with matching companions.

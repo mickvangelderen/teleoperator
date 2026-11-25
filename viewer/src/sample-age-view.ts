@@ -7,16 +7,16 @@ import { groupLabel } from "./group-name";
 import { groupColor, mountGroupLegend, mountSparkline } from "./sparkline";
 import type { MetricDisplay } from "./ui/metric-display";
 import { formatMeasurement } from "./ui/format";
-import { TwoSecondMedian } from "./statistics";
+import { TwoSecondAverage } from "./statistics";
 
 export function mountSampleAge(container: MetricDisplay) {
-  const chart = mountSparkline(container, "age-chart", "How much time passed between obtaining the sample and using it to compute the frame.\nNo render-to-photon delay is added.\nHeadline: 2 s median of the oldest used continuous sample.\nGroup values: 2 s medians. Delivery health is separate.");
+  const chart = mountSparkline(container, "age-chart", "How much time passed between obtaining the sample and using it to compute the frame.\nNo render-to-photon delay is added.\nEach frame contributes the age of its oldest used continuous sample, including frames that reuse a sample.\nThe headline and group values show 2 s averages.\nDelivery status is current. Delivery time and threshold show 2 s averages.");
   const delivery = document.createElement("strong"); delivery.id = "delivery-health-detail";
   chart.tooltip.prepend(delivery);
   const groups = mountGroupLegend(chart.tooltip, "ms");
-  const sampleMedian = new TwoSecondMedian(), deliveryMedian = new TwoSecondMedian(), thresholdMedian = new TwoSecondMedian();
+  const sampleAverage = new TwoSecondAverage(), deliveryAverage = new TwoSecondAverage(), thresholdAverage = new TwoSecondAverage();
   return {
-    reset() { chart.reset(); sampleMedian.reset(); deliveryMedian.reset(); thresholdMedian.reset(); },
+    reset() { chart.reset(); sampleAverage.reset(); deliveryAverage.reset(); thresholdAverage.reset(); },
     update(metrics: GroupMetric[], health: DeliveryHealth, capabilities?: Capabilities) {
       const { worst, atMs: now } = health;
       // Preserve transport health for existing consumers; its threshold applies
@@ -24,11 +24,11 @@ export function mountSampleAge(container: MetricDisplay) {
       setAttribute(container, "data-status", health.status);
       const continuous = metrics.filter(group => group.continuous);
       const available = continuous.flatMap(group => group.age === undefined ? [] : [group.age]);
-      container.update(sampleMedian.update(available.length ? Math.max(...available) : undefined, now));
-      const delivered = deliveryMedian.update(worst?.deliveryMs, now);
-      const threshold = thresholdMedian.update(worst?.thresholdMs, now);
+      container.update(sampleAverage.update(available.length ? Math.max(...available) : undefined, now));
+      const delivered = deliveryAverage.update(worst?.deliveryMs, now);
+      const threshold = thresholdAverage.update(worst?.thresholdMs, now);
       setSelectableText(delivery, `Delivery: ${health.status === "Stalled" ? "no new samples" : health.status.toLowerCase()} · ${formatMeasurement(delivered, "ms", 1)} · late above ${formatMeasurement(threshold, "ms", 1)}`);
-      groups(continuous.map(group => ({ group: group.group, label: groupLabel(capabilities, group.group), value: group.medianAge })));
+      groups(continuous.map(group => ({ group: group.group, label: groupLabel(capabilities, group.group), value: group.averageAge })));
       chart.update(continuous.map(group => ({ key: group.key, value: group.age, color: groupColor(group.group), peak: true, className: "sample-age-line" })), now);
     },
   };

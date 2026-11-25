@@ -1,14 +1,14 @@
 import { changedOnly, publicationRate, restGroup } from "./protocol";
 import { selectedBundle } from "./session";
 import type { Session, Subscription } from "./session";
-import { TwoSecondMedian } from "./statistics";
+import { TwoSecondAverage } from "./statistics";
 import { staleBundle } from "./tracking-view";
 
-type History = { membership: string; arrival: TwoSecondMedian; lag: TwoSecondMedian; age: TwoSecondMedian };
+type History = { membership: string; arrival: TwoSecondAverage; lag: TwoSecondAverage; age: TwoSecondAverage };
 export type GroupMetric = {
   group: number; key: string; continuous: boolean; onChange: boolean;
   arrival: number; requested?: number; lag?: number; age?: number;
-  medianArrival?: number; medianLag?: number; medianAge?: number;
+  averageArrival?: number; averageLag?: number; averageAge?: number;
 };
 const mean = (values: (number | undefined)[]) => {
   const available = values.filter((value): value is number => value !== undefined && Number.isFinite(value));
@@ -34,7 +34,7 @@ export class GroupMetrics {
       const membership = members.map(s => `${s.request.id}:${s.generation}`).join(",");
       let history = this.histories.get(group);
       if (!history || history.membership !== membership) {
-        history = { membership, arrival: new TwoSecondMedian(), lag: new TwoSecondMedian(), age: new TwoSecondMedian() };
+        history = { membership, arrival: new TwoSecondAverage(), lag: new TwoSecondAverage(), age: new TwoSecondAverage() };
         this.histories.set(group, history);
       }
       const timed = members.filter(s => !changedOnly(s.request));
@@ -60,10 +60,10 @@ export class GroupMetrics {
       const lag = !missing && !missingTarget && represented !== undefined ? session!.sampleLag(represented, now, renderToPhotonMs) : undefined;
       groups.push({ group, key: `${group}:${membership}`, continuous, onChange: timed.length === 0,
         arrival, requested: timed.length ? timed.reduce((sum, s) => sum + publicationRate(s.request), 0) : undefined,
-        lag, age, medianArrival: history.arrival.update(arrival, now), medianLag: history.lag.update(lag, now),
-        medianAge: history.age.update(age, now) });
+        lag, age, averageArrival: history.arrival.update(arrival, now), averageLag: history.lag.update(lag, now),
+        averageAge: history.age.update(age, now) });
     }
     const continuous = groups.filter(group => group.continuous);
-    return { groups, arrival: mean(continuous.map(g => g.medianArrival)), lag: mean(continuous.map(g => g.medianLag)) };
+    return { groups, arrival: mean(continuous.map(g => g.averageArrival)), lag: mean(continuous.map(g => g.averageLag)) };
   }
 }

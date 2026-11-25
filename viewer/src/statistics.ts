@@ -27,14 +27,14 @@ export class RollingRate {
   clear() { this.samples.length = 0; this.first = 0; this.total = 0; }
 }
 
-export class TwoSecondMedian {
+export class TwoSecondAverage {
   private samples: { at: number; value: number }[] = [];
   reset() { this.samples.length = 0; }
   update(value: number | undefined, now: number): number | undefined {
     if (value === undefined) { this.reset(); return undefined; }
     while (this.samples.length && this.samples[0].at <= now - 2000) this.samples.shift();
     this.samples.push({ at: now, value });
-    return median(this.samples.map(sample => sample.value));
+    return this.samples.reduce((sum, sample) => sum + sample.value, 0) / this.samples.length;
   }
 }
 

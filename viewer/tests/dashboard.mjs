@@ -112,7 +112,7 @@ try {
   assert.deepEqual(lagColors, (await page.locator(".arrival-actual-line").evaluateAll(lines => lines.map(e => e.getAttribute("stroke")))).slice(0, 2));
   await page.locator("#lag-metric").focus();
   assert.equal(await page.locator("#lag-chart-tooltip").isVisible(), true);
-  assert.match(await page.locator("#lag-chart-tooltip").textContent(), /mean of available 2 s group medians/);
+  assert.match(await page.locator("#lag-chart-tooltip").textContent(), /The headline averages the available groups equally/);
   await page.keyboard.press("Escape");
   await page.locator("header #connect").focus();
   assert.equal(await page.locator("#age-metric .metric-label").textContent(), "SAMPLE AGE");
@@ -134,9 +134,9 @@ try {
   assert.match(await page.locator("#lag-chart-tooltip").textContent(), /How far the time the sample represents falls behind the expected display time\./);
   await page.screenshot({ path: fileURLToPath(new URL("../../.artifacts/viewer/dashboard/sample-lag-tooltip.png", import.meta.url)) });
   await page.evaluate(() => { window.dashboardFixture.missingTargets[1] = true; });
-  await page.waitForFunction(() => window.frameMetrics.groups[1].medianLag === undefined && Number.isFinite(window.frameMetrics.groups[1].medianAge));
-  assert.equal(await page.locator('#lag-chart-tooltip [data-group="1"] .group-median').textContent(), "—");
-  assert.match(await page.locator('#age-chart-tooltip [data-group="1"] .group-median').textContent(), /ms$/);
+  await page.waitForFunction(() => window.frameMetrics.groups[1].averageLag === undefined && Number.isFinite(window.frameMetrics.groups[1].averageAge));
+  assert.equal(await page.locator('#lag-chart-tooltip [data-group="1"] .group-value').textContent(), "—");
+  assert.match(await page.locator('#age-chart-tooltip [data-group="1"] .group-value').textContent(), /ms$/);
   await page.locator("#render-to-photon").fill("0");
   await page.evaluate(() => { window.dashboardFixture.missingTargets = [false, false]; window.dashboardFixture.acquiredAges = [0, 0]; window.dashboardFixture.lags = [20, 80]; });
   await page.waitForTimeout(2100);
@@ -169,16 +169,16 @@ try {
   assert.ok(pulse.high && pulse.recovered, "A one-frame sample lag spike and recovery reached the dashboard");
   assert.equal(Math.floor(pulse.high.at / 100), Math.floor(pulse.recovered.at / 100), "Spike and recovery share a graph bucket");
   await page.waitForTimeout(120);
-  assert.ok(parseFloat(await page.locator("#sample-lag").textContent()) < 100, "A brief group spike does not replace the headline median");
+  assert.ok(parseFloat(await page.locator("#sample-lag").textContent()) < 100, "The two-second headline average smooths a single-frame spike");
   assert.ok(await page.locator("#lag-chart path").first().evaluate(el => /[ML][^,]+,4\.00/.test(el.getAttribute("d"))), "Raw lag trace retains the spike");
   await page.evaluate(() => { window.dashboardFixture.lags[0] = 20; window.dashboardFixture.paused = true; });
-  await page.waitForFunction(() => document.querySelector('#lag-chart-tooltip [data-group="1"] .group-median').textContent === "—");
+  await page.waitForFunction(() => document.querySelector('#lag-chart-tooltip [data-group="1"] .group-value').textContent === "—");
   const available = await page.evaluate(() => ({
     headline: document.querySelector("#sample-lag").textContent,
-    known: document.querySelector('#lag-chart-tooltip [data-group="0"] .group-median').textContent,
+    known: document.querySelector('#lag-chart-tooltip [data-group="0"] .group-value').textContent,
     missing: document.querySelector('#lag-chart-tooltip [data-group="1"] .group-note').textContent,
   }));
-  assert.equal(available.headline, available.known, "One missing group does not hide the known group median");
+  assert.equal(available.headline, available.known, "One missing group does not hide the known group average");
   assert.equal(available.missing, "Unavailable");
   assert.ok((await page.locator("#lag-chart path").first().getAttribute("d")).includes("L"), "Known group trace remains visible");
   await page.locator("#lag-metric .metric-label").hover();
@@ -186,7 +186,7 @@ try {
   assert.match(await page.locator('#lag-chart-tooltip [data-group="0"] .group-label').textContent(), /Inputs/);
   await page.locator("#lag-chart-tooltip").hover();
   assert.equal(await page.locator("#lag-chart-tooltip").isVisible(), true);
-  await page.screenshot({ path: fileURLToPath(new URL("../../.artifacts/viewer/dashboard/available-median-tooltip.png", import.meta.url)) });
+  await page.screenshot({ path: fileURLToPath(new URL("../../.artifacts/viewer/dashboard/available-average-tooltip.png", import.meta.url)) });
   await page.evaluate(() => { window.dashboardFixture.lags[0] = -60; });
   await page.waitForFunction(() => parseFloat(document.querySelector("#sample-lag").textContent) < 0);
   await page.evaluate(() => { window.dashboardFixture.paused = false; window.dashboardFixture.lags[0] = 20; });

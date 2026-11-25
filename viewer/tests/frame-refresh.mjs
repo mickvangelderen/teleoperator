@@ -54,7 +54,7 @@ export async function checkFrameRate(page) {
   } finally { await page.evaluate(() => { delete window.frameRateView; }); }
 }
 
-export async function checkMetricMedians(page) {
+export async function checkMetricAverages(page) {
   const result = await page.evaluate(async () => {
     const sessionUrl = performance.getEntriesByType("resource").find(e => new URL(e.name).pathname === "/src/session.ts")?.name ?? "/src/session.ts";
     const { Session } = await import(sessionUrl);
@@ -138,7 +138,13 @@ export async function checkMetricMedians(page) {
   });
   const expected = value => ({ "sample-lag": `${value}.00 ms`, "sample-age": `${value}.0 ms`, "estimated-latency": `${value}.00 ms`, "arrival-rate": `${value}.0 Hz`, "frame-rate": `${value} fps`, "delivery-health-detail": `Delivery: fresh · ${value}.0 ms · late above ${value + 20}.0 ms` });
   assert.deepEqual(result.baseline, expected(50));
-  assert.deepEqual(result.spike, expected(50), "Every displayed metric rejects a brief spike");
+  for (const id of ["sample-lag", "sample-age", "estimated-latency", "arrival-rate", "frame-rate"]) {
+    const value = parseFloat(result.spike[id]);
+    assert.ok(value > 50 && value < 1000, `${id} includes the brief spike in its average: ${result.spike[id]}`);
+  }
+  const delivery = result.spike["delivery-health-detail"].match(/^Delivery: fresh · ([\d.]+) ms · late above ([\d.]+) ms$/);
+  assert.ok(delivery && Number(delivery[1]) > 50 && Number(delivery[1]) < 1000);
+  assert.ok(Math.abs(Number(delivery[2]) - Number(delivery[1]) - 20) < 0.01, "The displayed threshold averages the same frames as the delivery time");
   for (const graph of result.graphSpikes) assert.equal(graph.changed, true, `${graph.selector} must still show the raw spike`);
   assert.deepEqual(result.sustained, expected(75), "All displayed values follow sustained changes within two seconds");
   for (const id of ["sample-lag", "sample-age", "estimated-latency", "delivery-health-detail"]) assert.equal(result.missing[id], id === "delivery-health-detail" ? "Delivery: unknown · — · late above —" : "—", "Missing estimates clear display history immediately");
