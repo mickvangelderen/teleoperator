@@ -145,7 +145,7 @@ export class SubscriptionEditorModel {
   create(group: number) {
     if (!Number.isInteger(group) || group < 0 || group >= this.capabilities.groups.length) throw new Error("Unknown acquisition group");
     const rest = restGroup(this.capabilities, group);
-    const draft: SubscriptionDraft = { ...timing(Math.min(this.capabilities.groups[group], 60)), delivery: rest ? 2 : 1, automatic: !rest, sequence: null,
+    const draft: SubscriptionDraft = { ...timing(Math.min(this.capabilities.groups[group], 60)), delivery: 1, automatic: !rest, sequence: null,
       bundles: [{ key: this.nextKey++, bindings: [] }] };
     if (rest) { draft.bundles.push({ key: this.nextKey++, bindings: [] }); draft.sequence = 2; }
     const entry: EditorSubscription = { key: this.nextKey++, group, draft, applied: copy(draft) };

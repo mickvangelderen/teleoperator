@@ -300,7 +300,7 @@ test("fixed boolean packing crosses bytes and ignores unused high bits", () => {
   assert.throws(()=>decodeTracking(b.slice(0,-1),caps,r));
 });
 
-test("only dedicated rest groups default to change-driven reliable publication", () => {
+test("only dedicated rest groups default to change-driven publication", () => {
   const c = specCaps(spec.capabilities.device);
   assert.equal(restGroup(c,1),true); assert.equal(restGroup(c,0),false);
   c.descriptors[0].group=1;

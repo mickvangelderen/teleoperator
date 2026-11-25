@@ -178,7 +178,7 @@ export class Connection {
                 c.groups.forEach((max, group) => {
                   const samples = c.descriptors.flatMap((d, descriptor) => d.group === group ? [{ descriptor, format: preferredFormat(d), space: d.spaces[0] ?? 0 }] : []);
                   const rest = restGroup(c, group);
-                  if (samples.length && !this.stopped) this.publish({ id: group + 1, group, delivery: rest ? 2 : 1, ...timing(Math.min(max, 60)), sequenceNumberFormat: rest ? 2 : null, bundles: rest ? [[], samples] : [samples] }, !rest);
+                  if (samples.length && !this.stopped) this.publish({ id: group + 1, group, delivery: 1, ...timing(Math.min(max, 60)), sequenceNumberFormat: rest ? 2 : null, bundles: rest ? [[], samples] : [samples] }, !rest);
                 });
               }
             }

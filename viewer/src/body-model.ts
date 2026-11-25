@@ -49,7 +49,7 @@ export class BodyModel {
     this.root.visible = !!sample?.active && !!skeleton;
     if (!this.root.visible || !sample || !skeleton) return;
     // Layouts can be reordered by capability discovery. Cache only the mapping,
-    // never the rest values: a new reliable rest snapshot can change calibration.
+    // never the rest values: a new rest snapshot can change calibration.
     if (this.ids.length !== skeleton.joints.length || skeleton.joints.some((j, i) => j.id !== this.ids[i])) {
       this.ids = skeleton.joints.map(j => j.id);
       this.index = new Map(this.ids.map((id, i) => [id, i]));

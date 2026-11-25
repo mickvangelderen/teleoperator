@@ -40,7 +40,10 @@ export async function checkRecording(browser, url) {
     packets.forEach((packet, index) => assert.deepEqual(packet, observed[index], `Verbatim wire message ${index}`));
     assert.deepEqual(packets.slice(0, 3).map(packet => [packet.flags, packet.bytes[0]]), [[2, 1], [0, 2], [0, 3]]);
     assert.ok(packets.some(packet => packet.flags === 2 && packet.bytes[0] === 4), "Subscription descriptions captured");
-    assert.ok(packets.some(packet => packet.flags === 0 && packet.bytes[0] === 9), "Reliable rest samples captured");
+    const restRequest = packets.find(p => p.flags === 2 && p.bytes[0] === 4 && Buffer.from(p.bytes).readUInt32LE(5) === 3);
+    assert.ok(restRequest, "Rest subscription captured");
+    const restId = Buffer.from(restRequest.bytes).readUInt32LE(1);
+    assert.ok(packets.some(p => p.flags === 1 && p.bytes[0] === 9 && Buffer.from(p.bytes).readUInt32LE(1) === restId), "On-change rest publication arrived over the unreliable channel");
     assert.ok(packets.some(packet => packet.flags === 1 && packet.bytes[0] === 9), "Unreliable live samples captured");
     assert.ok(packets.some(packet => packet.flags === 3 && packet.bytes[0] === 13), "Exact unreliable ACKs captured");
     console.log(`PASS: ${packets.length} WebRTC messages saved byte-for-byte in observed order (${bytes.length} bytes): ${path}`);

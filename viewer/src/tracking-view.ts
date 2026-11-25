@@ -126,7 +126,7 @@ export function spatialFrames(session: Session | undefined, now: number, rest = 
     const a = revisions.find(r => r.group === c!.descriptors[live].group && r.target === target && r.timestamp === liveSample.packet!.timestamp);
     const b = revisions.find(r => r.group === target && r.target === target && r.timestamp === restSample.packet!.timestamp);
     if (!a || !b || (a.stale && !liveSample.stale) || b.stale) return false;
-    // The reliable definition may be a calibration update behind the live joints.
+    // The retained definition may be a calibration update behind the live joints.
     // Use the measured poses with that earlier calibration until its replacement arrives.
     return a.timestamp > b.timestamp || BigInt.asUintN(Math.min(a.bits, b.bits), a.value) === BigInt.asUintN(Math.min(a.bits, b.bits), b.value);
   };
