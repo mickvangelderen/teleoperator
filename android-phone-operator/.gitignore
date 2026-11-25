@@ -1,0 +1,7 @@
+/target/
+/.gradle/
+/build/android/
+
+# Local Android SDK settings and the existing debug signing key.
+/local.properties
+/build/debug.keystore
