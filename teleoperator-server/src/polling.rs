@@ -3,6 +3,7 @@
 use crate::{EncodedAcquisition, PublicationState, Result, Subscription};
 use std::{
     collections::{BTreeMap, VecDeque},
+    num::NonZeroUsize,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -11,17 +12,28 @@ use std::{
 
 pub const MIN_SLEEP_NS: u64 = 1_000_000;
 
-#[derive(Debug, Default)]
-struct Estimate(VecDeque<u64>);
+#[derive(Debug)]
+struct Estimate {
+    samples: VecDeque<u64>,
+    limit: NonZeroUsize,
+}
+impl Default for Estimate {
+    fn default() -> Self {
+        Self {
+            samples: VecDeque::new(),
+            limit: NonZeroUsize::new(3).unwrap(),
+        }
+    }
+}
 impl Estimate {
     fn observe(&mut self, elapsed: u64) {
-        if self.0.len() == 3 {
-            self.0.pop_front();
+        if self.samples.len() == self.limit.get() {
+            self.samples.pop_front();
         }
-        self.0.push_back(elapsed);
+        self.samples.push_back(elapsed);
     }
     fn maximum(&self, initial: u64) -> u64 {
-        self.0.iter().copied().max().unwrap_or(initial)
+        self.samples.iter().copied().max().unwrap_or(initial)
     }
 }
 
@@ -181,7 +193,6 @@ struct Demand {
 pub struct PollingLoop {
     demands: BTreeMap<u64, Demand>,
     allowance: Estimate,
-    min_wakeup_allowance: u64,
     overload: Arc<Mutex<Overload>>,
 }
 
@@ -277,12 +288,15 @@ impl PollDelivery {
 }
 
 impl PollingLoop {
-    /// Reserve dispatch time on hosts that must encode and hand off each sample
-    /// on the serial polling thread. Larger observed timer overruns still apply.
-    pub fn with_min_wakeup_allowance(nanoseconds: u64) -> Self {
+    /// Estimate timer lateness using the largest of the last `length` actual
+    /// wake observations. Query and outgoing-queue estimates use their own histories.
+    pub fn with_wakeup_history(length: NonZeroUsize) -> Self {
         Self {
-            min_wakeup_allowance: nanoseconds,
-            ..Self::default()
+            allowance: Estimate {
+                limit: length,
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
 
@@ -370,10 +384,7 @@ impl PollingLoop {
         PollPlan {
             queries: queries.into(),
             visited: false,
-            allowance: self
-                .allowance
-                .maximum(MIN_SLEEP_NS)
-                .max(self.min_wakeup_allowance),
+            allowance: self.allowance.maximum(MIN_SLEEP_NS),
         }
     }
 
@@ -426,58 +437,104 @@ impl PollingLoop {
         PollStep::Idle
     }
 
-    /// Hand the acquired values to the connection immediately. The sender wakes
-    /// through the host's normal source-update signal. A schedule change during a
-    /// query invalidates that result even if the new phase gives the same slot.
-    pub fn complete(&mut self, q: PollQuery, acquisition: Result<EncodedAcquisition>, now: u64) {
-        let Some(demand) = self.demands.get_mut(&q.key) else {
-            return;
-        };
+    /// Release the device loop as soon as the physical sample is acquired. The
+    /// host may send this token and the sample to a FIFO encoder on another thread.
+    pub fn acquired(&mut self, q: PollQuery, acquired_at: u64, now: u64) -> Option<PollCompletion> {
+        let demand = self.demands.get_mut(&q.key)?;
         let mut state = demand.state.lock().unwrap();
         if !q.applies(demand, &state) {
-            return;
+            return None;
         }
         state.advance(q.slot, now);
-        let acquisition = match acquisition {
-            Ok(a) => a,
-            Err(e) => {
-                state.error = Some(e);
-                return;
-            }
-        };
-        let acquired_at = acquisition.acquired_at;
-        if acquired_at > now {
-            state.error = Some("Acquisition exceeds current clock".into());
-            return;
+        if acquired_at > now || acquired_at == u64::MAX {
+            state.error = Some("Invalid acquisition timestamp".into());
+            return None;
         }
         if let Some(duration) = acquired_at.checked_sub(q.started) {
             demand.duration.observe(duration);
         }
-        state.observe(acquisition);
-        if state.error.is_some() {
+        drop(state);
+        // Advance the evidence window regardless of encoding, queue disposition
+        // or deliberate silence. A polling-caused miss can refine this same pass.
+        self.overload
+            .lock()
+            .unwrap()
+            .observation(q.key, q.epoch, q.pass, false);
+        Some(PollCompletion {
+            state: q.state,
+            revision: q.revision,
+            delivery: PollDelivery {
+                key: q.key,
+                pass: q.pass,
+                connection: demand.connection.clone(),
+                queue: demand.queue,
+                overload: self.overload.clone(),
+                epoch: q.epoch,
+                deadline: q.deadline,
+                slot: q.slot,
+                acquired_at,
+            },
+        })
+    }
+
+    /// Synchronous handoff for sources that encode on the device thread.
+    pub fn complete(&mut self, q: PollQuery, acquisition: Result<EncodedAcquisition>, now: u64) {
+        let acquired_at = acquisition.as_ref().map_or(now, |a| a.acquired_at);
+        if let Some(completion) = self.acquired(q, acquired_at, now) {
+            completion.finish(acquisition);
+        }
+    }
+}
+
+/// The host finishes acquired samples in FIFO order per subscription so every
+/// observed value transition reaches acknowledgment bookkeeping.
+pub struct PollCompletion {
+    state: Arc<Mutex<PublicationState>>,
+    revision: u64,
+    delivery: PollDelivery,
+}
+impl PollCompletion {
+    /// Offer this slot for transport as soon as encoding finishes, then wake the
+    /// sender via its usual source-update signal. Obsolete leases and schedules
+    /// cannot overwrite a new subscription or a newer prediction binding.
+    pub fn finish(self, acquisition: Result<EncodedAcquisition>) {
+        let delivery = self.delivery;
+        let registry = delivery.overload.lock().unwrap();
+        let Some(member) = registry.members.get(&delivery.key) else {
+            return;
+        };
+        if delivery.connection.ending() || delivery.pass <= member.registered_after {
             return;
         }
-        let publish = state.has_values_to_send();
-        state.ready = publish.then(|| PollDelivery {
-            key: q.key,
-            pass: q.pass,
-            connection: demand.connection.clone(),
-            queue: demand.queue,
-            overload: self.overload.clone(),
-            epoch: q.epoch,
-            deadline: q.deadline,
-            slot: q.slot,
-            acquired_at,
-        });
+        let mut state = self.state.lock().unwrap();
+        drop(registry);
+        if state.retired || state.error.is_some() || state.schedule_revision != self.revision {
+            return;
+        }
+        let acquisition = match acquisition {
+            Ok(a) if a.acquired_at == delivery.acquired_at => a,
+            Ok(_) => {
+                state.error = Some("Encoded acquisition timestamp changed".into());
+                return;
+            }
+            Err(reason) => {
+                state.error = Some(reason);
+                return;
+            }
+        };
+        state.observe(acquisition);
+        if !state.has_values_to_send() {
+            state.ready = None;
+            return;
+        }
+        let late = delivery.acquired_at > delivery.slot;
+        let (key, epoch, pass) = (delivery.key, delivery.epoch, delivery.pass);
+        let overload = delivery.overload.clone();
+        state.ready = Some(delivery);
         drop(state);
-        // Record a completed poll even when no bytes reach the transport (empty,
-        // superseded or backpressured). Submission can refine this same pass.
-        self.overload.lock().unwrap().observation(
-            q.key,
-            q.epoch,
-            q.pass,
-            publish && acquired_at > q.slot,
-        );
+        if late {
+            overload.lock().unwrap().observation(key, epoch, pass, true);
+        }
     }
 }
 

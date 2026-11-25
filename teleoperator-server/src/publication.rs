@@ -117,6 +117,7 @@ impl PublicationState {
         }
     }
     pub fn invalidate_acquisition(&mut self) {
+        self.advance_revision();
         self.available = false;
         self.ready = None;
     }
@@ -124,11 +125,14 @@ impl PublicationState {
         self.timing = timing;
         self.next_slot = timing.next_at(now);
         self.eligible_since = now;
+        self.advance_revision();
+        self.ready = None;
+    }
+    fn advance_revision(&mut self) {
         self.schedule_revision = self
             .schedule_revision
             .checked_add(1)
-            .expect("Schedule revision exhausted");
-        self.ready = None;
+            .expect("Publication revision exhausted");
     }
     pub fn timing(&self) -> Timing {
         self.timing

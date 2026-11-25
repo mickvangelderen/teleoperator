@@ -133,14 +133,17 @@ fn independent_deadline_ordering_vectors() {
 }
 
 #[test]
-fn wakeup_margin_keeps_dispatch_time_and_tracks_larger_timer_overruns() {
-    let mut poll = PollingLoop::with_min_wakeup_allowance(MS / 2);
+fn wakeup_history_expires_old_timer_observations_at_the_configured_length() {
+    let mut poll = PollingLoop::with_wakeup_history(NonZeroUsize::new(5).unwrap());
     let sub = subscribe(&mut peer(), 1, 1, 20 * MS, 10 * MS);
     poll.insert(1, &sub, &PollingDomain::default().establish(|| {}));
-    poll.woke(0, MS / 10);
+    poll.woke(0, MS / 2);
+    for _ in 0..4 {
+        poll.woke(MS, MS + 10);
+    }
     assert_eq!(poll.plan().wake(), Some(10 * MS - MS / 2));
-    poll.woke(20 * MS, 22 * MS);
-    assert_eq!(poll.plan().wake(), Some(8 * MS));
+    poll.woke(MS, MS + 10);
+    assert_eq!(poll.plan().wake(), Some(10 * MS - 10));
 }
 
 #[test]
@@ -510,4 +513,80 @@ fn a_late_handoff_counts_when_polling_also_missed_its_deadline() {
         peer.submitted_at(send.token, true, at + MS).unwrap();
     }
     assert_eq!(evicted.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn acquiring_releases_the_device_before_encoding_or_transport() {
+    let conn = PollingDomain::default().establish(|| {});
+    let mut poll = PollingLoop::default();
+    let mut peer = peer();
+    let sub = subscribe(&mut peer, 1, 1, 20 * MS, 100 * MS);
+    poll.insert(1, &sub, &conn);
+    poll.insert(2, &subscribe(&mut peer, 2, 1, 20 * MS, 100 * MS), &conn);
+    let mut plan = poll.plan();
+    let first = query(&mut poll, &mut plan, 99 * MS);
+    let at = 99 * MS + 100_000;
+    let encoding = poll.acquired(first, at, at).unwrap();
+    assert_eq!(sub.publication.lock().unwrap().next_wake(), Some(120 * MS));
+    assert_eq!(poll.demands[&1].duration.maximum(0), 100_000);
+    // A second device query can finish while encoding the first is still pending.
+    let second = query(&mut poll, &mut plan, at);
+    assert_eq!(second.key, 2);
+    let next = poll.acquired(second, at + 20, at + 20).unwrap();
+    assert!(peer.prepare(100 * MS).unwrap().is_none());
+    let sent_at = 101 * MS;
+    encoding.finish(acquisition(at));
+    let packet = peer.prepare(sent_at).unwrap().unwrap();
+    let decoded =
+        decode_publication(&packet.bytes, &peer.session().capabilities, &sub.request).unwrap();
+    assert_eq!(decoded.acquired_at, at);
+    peer.submitted_at(packet.token, true, sent_at).unwrap();
+    assert_eq!(conn.0.queues[0].lock().unwrap().maximum(0), sent_at - at);
+    assert_eq!(poll.demands[&1].duration.maximum(0), 100_000);
+    next.finish(acquisition(at + 20));
+    assert!(peer.prepare(sent_at).unwrap().is_some());
+}
+
+#[test]
+fn stale_encoding_cannot_publish_or_end_a_changed_subscription() {
+    let conn = PollingDomain::default().establish(|| {});
+    for change in [
+        "timing",
+        "invalidate",
+        "replace lease",
+        "remove lease",
+        "replace subscription",
+    ] {
+        let mut poll = PollingLoop::default();
+        let mut peer = peer();
+        let sub = subscribe(&mut peer, 1, 1, 20 * MS, 100 * MS);
+        poll.insert(1, &sub, &conn);
+        let mut plan = poll.plan();
+        let q = query(&mut poll, &mut plan, 100 * MS);
+        let pending = poll.acquired(q, 100 * MS, 100 * MS).unwrap();
+        match change {
+            "timing" => peer
+                .receive(
+                    Channel::Reliable,
+                    &encode(&Message::UpdateSchedule {
+                        id: 1,
+                        timing: sub.request.timing(),
+                    }),
+                    100 * MS,
+                )
+                .unwrap(),
+            "invalidate" => peer.invalidate(1).unwrap(),
+            "replace lease" => poll.insert(1, &sub, &conn),
+            "remove lease" => poll.remove(1),
+            "replace subscription" => {
+                subscribe(&mut peer, 1, 1, 20 * MS, 100 * MS);
+            }
+            _ => unreachable!(),
+        }
+        // Even an encoding error for stale work must not terminate its successor.
+        pending.finish(Err("stale encoding error".into()));
+        assert!(sub.publication.lock().unwrap().error.is_none(), "{change}");
+        assert!(peer.prepare(100 * MS).unwrap().is_none(), "{change}");
+        assert!(peer.session().active.contains_key(&1));
+    }
 }
