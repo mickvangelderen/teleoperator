@@ -246,6 +246,27 @@ fn observed_aba_and_change_during_send_never_acknowledge_new_state() {
     assert!(pending(&state).is_empty());
 }
 #[test]
+fn a_change_after_a_long_idle_period_uses_the_next_publication_slot() {
+    let (_, mut r) = request("mixed");
+    r.bundles[0].clear();
+    r.interval = 10;
+    r.phase = 3;
+    let mut state = PublicationState::new(&r, 0);
+    state.poll_on_source_change(0);
+    assert_eq!(state.next_wake(), Some(3));
+    observed(&mut state, vec![vec![], vec![1], vec![2]], 1);
+    assert!(state.opportunity(3));
+    state.submitted(state.candidate().unwrap());
+    assert_eq!(state.next_wake(), Some(13));
+    state.acknowledge(0);
+    assert_eq!(state.next_wake(), None);
+    state.poll_on_source_change(456);
+    assert_eq!(state.next_wake(), Some(463));
+    assert!(!state.opportunity(456));
+    observed(&mut state, vec![vec![], vec![1], vec![2]], 2);
+    assert_eq!(state.next_wake(), None, "selected values are unchanged");
+}
+#[test]
 fn bounded_history_retires_half_range_even_during_continuous_only_sends() {
     for format in [
         SequenceNumberFormat::U16,

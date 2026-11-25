@@ -24,6 +24,7 @@ pub struct PublicationState {
     timing: Timing,
     format: Option<SequenceNumberFormat>,
     continuous_empty: bool,
+    source_notifies_changes: bool,
     pub(crate) polled: bool,
     pub(crate) retired: bool,
     pub(crate) schedule_revision: u64,
@@ -46,6 +47,7 @@ impl PublicationState {
             timing: r.timing(),
             format: r.sequence_number_format,
             continuous_empty: r.bundles[0].is_empty(),
+            source_notifies_changes: false,
             polled: false,
             retired: false,
             schedule_revision: 0,
@@ -141,7 +143,22 @@ impl PublicationState {
     pub fn timing(&self) -> Timing {
         self.timing
     }
+    /// For an on-change source, call at registration and whenever the source
+    /// signals a change. Poll on the requested grid until all changes are ACKed.
+    pub fn poll_on_source_change(&mut self, now: u64) {
+        if self.continuous_empty {
+            self.source_notifies_changes = true;
+            self.invalidate_acquisition();
+            self.next_slot = self
+                .next_slot
+                .and_then(|slot| self.timing.next_at(slot.max(now)));
+            self.eligible_since = now;
+        }
+    }
     pub fn next_wake(&self) -> Option<u64> {
+        if self.source_notifies_changes && self.available && !self.has_values_to_send() {
+            return None;
+        }
         self.next_slot
             .filter(|slot| self.timing.target_at(*slot).is_some())
     }

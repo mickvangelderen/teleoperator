@@ -284,6 +284,13 @@ impl Hub {
             catalog: Mutex::new(catalog.clone()),
             publication: subscription.publication.clone(),
         };
+        if group == Group::Rest && demand.request.bundles[0].is_empty() {
+            demand
+                .publication
+                .lock()
+                .unwrap()
+                .poll_on_source_change(self.now() as u64);
+        }
         demands.entries.insert(id, Arc::new(demand));
         demands.planner.insert(id, subscription, connection);
         self.reschedule();
@@ -348,6 +355,22 @@ impl Hub {
         definition.version = self.next_skeleton_version();
         let definition = Arc::new(definition);
         *current = Some(definition.clone());
+        drop(current);
+        let demands = self.demands.lock().unwrap();
+        let now = self.now() as u64;
+        for demand in demands
+            .entries
+            .values()
+            .filter(|d| d.group == Group::Rest && d.request.bundles[0].is_empty())
+        {
+            demand
+                .publication
+                .lock()
+                .unwrap()
+                .poll_on_source_change(now);
+        }
+        drop(demands);
+        self.reschedule();
         Some(definition)
     }
 
@@ -869,6 +892,84 @@ mod tests {
                 releases: 6,
             }
         )));
+    }
+    #[test]
+    fn acknowledged_rest_sleeps_until_the_native_definition_changes() {
+        use crate::protocol::*;
+        let hub = Hub::new("test");
+        hub.initialized.store(true, Ordering::SeqCst);
+        hub.body_supported.store(true, Ordering::SeqCst);
+        hub.set_available(true);
+        let mut joints = body::synthetic_skeleton().joints.clone();
+        let first = hub.retain_skeleton(100, 1, joints.clone()).unwrap();
+        let catalog = crate::publication::Catalog::snapshot(&hub);
+        let descriptor = catalog
+            .capabilities
+            .descriptors
+            .iter()
+            .position(|d| d.id == "/body/FB/rest/revision")
+            .unwrap();
+        let mut session = Session::new(catalog.capabilities.clone());
+        session.handle(Message::Offer(vec![1]), 0).unwrap();
+        session
+            .handle(
+                Message::Subscribe(Request {
+                    id: 1,
+                    group: Group::Rest as u32,
+                    channel: 1,
+                    interval: 20_000_000,
+                    phase: 5_000_000,
+                    prediction_offset: 0,
+                    sequence_number_format: Some(SequenceNumberFormat::U32),
+                    bundles: vec![
+                        vec![],
+                        vec![SampleBinding {
+                            descriptor: descriptor as u32,
+                            format: 4,
+                            space: 0,
+                        }],
+                    ],
+                }),
+                0,
+            )
+            .unwrap();
+        let sub = &session.active[&1];
+        let _lease = hub.subscribe(sub, &catalog, &hub.polling_domain.establish(|| {}));
+        let publish = |skeleton: &Arc<Skeleton>| {
+            let slot = sub.publication.lock().unwrap().next_wake().unwrap();
+            assert_eq!(slot % 20_000_000, 5_000_000);
+            let query = query_at(&hub, slot);
+            let mut sample = synthetic_sample(&hub, Group::Rest, slot as i64, skeleton);
+            Arc::make_mut(&mut sample).acquired_at = slot as i64;
+            hub.acquired(query, Ok(sample), slot).unwrap().encode(&hub);
+            let mut state = sub.publication.lock().unwrap();
+            let candidate = state.candidate().unwrap();
+            let sequence = candidate.sequence.unwrap();
+            state.submitted(candidate);
+            sequence
+        };
+        assert_eq!(publish(&first), 0);
+        assert_eq!(
+            publish(&first),
+            1,
+            "retry on the next slot until acknowledged"
+        );
+        sub.publication.lock().unwrap().acknowledge(1);
+        let wake = || hub.demands.lock().unwrap().planner.plan().wake();
+        assert!(wake().is_none());
+        hub.retain_skeleton(101, 1, joints.clone()).unwrap();
+        assert!(wake().is_none(), "equivalent native refresh stays idle");
+        joints[1].rest.position[0] += 0.01;
+        let changed = hub.retain_skeleton(102, 1, joints).unwrap();
+        assert!(wake().is_some());
+        assert_eq!(publish(&changed), 2);
+        sub.publication.lock().unwrap().acknowledge(0);
+        assert!(
+            wake().is_some(),
+            "old ACK cannot suppress the changed definition"
+        );
+        sub.publication.lock().unwrap().acknowledge(2);
+        assert!(wake().is_none());
     }
     #[test]
     fn reads_retained_skeleton_and_revision_at_the_current_acquisition() {
