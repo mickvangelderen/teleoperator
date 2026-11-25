@@ -187,24 +187,19 @@ impl Tracker {
             if result.into_raw() < 0 {
                 return Err(result);
             }
-            let skeleton = Skeleton {
-                acquired_at,
-                version: hub.next_skeleton_version(),
-                reference_version,
-                joints: joints
-                    .iter()
-                    .map(|j| Joint {
-                        id: j.joint as u32,
-                        parent: j.parent_joint,
-                        name: format!("{:?}", sys::BodyJointFB::from_raw(j.joint)),
-                        rest: pose(j.pose, 15),
-                    })
-                    .collect(),
-            };
-            if !skeleton.valid() {
-                return Err(sys::Result::ERROR_VALIDATION_FAILURE);
-            }
-            self.skeleton = Some(Arc::new(skeleton));
+            let joints = joints
+                .iter()
+                .map(|j| Joint {
+                    id: j.joint as u32,
+                    parent: j.parent_joint,
+                    name: format!("{:?}", sys::BodyJointFB::from_raw(j.joint)),
+                    rest: pose(j.pose, 15),
+                })
+                .collect();
+            let skeleton = hub
+                .retain_skeleton(acquired_at, reference_version, joints)
+                .ok_or(sys::Result::ERROR_VALIDATION_FAILURE)?;
+            self.skeleton = Some(skeleton);
             self.changed = locations.skeleton_changed_count;
         }
         let active = bool::from(locations.is_active);

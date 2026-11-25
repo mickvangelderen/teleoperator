@@ -514,14 +514,7 @@ impl Catalog {
                     .as_ref()
                     .map(|b| &b.skeleton)
                     .or(self.skeleton.as_ref())?;
-                let joint = skeleton.joints.get(*i)?;
-                if joint.parent < 0 {
-                    return Some(pose_value(&Pose::default()));
-                }
-                let parent = &skeleton.joints.get(joint.parent as usize)?.rest;
-                let relative = relative_pose(&joint.rest, parent);
-                // Rest has no validity companions: failed conversion is not an identity pose.
-                (pose_flags(&relative) & 3 == 3).then(|| pose_value(&relative))
+                Some(Value::Numbers(skeleton.rest_components(*i)?.to_vec()))
             }
             Source::Joint(i) => {
                 let pose = if let Some(body) = &sample.body {
@@ -569,6 +562,36 @@ impl Catalog {
         }
     }
 }
+impl body::Skeleton {
+    fn rest_components(&self, i: usize) -> Option<[f64; 7]> {
+        let joint = self.joints.get(i)?;
+        if joint.parent < 0 {
+            return Some(pose_components(&Pose::default()));
+        }
+        let parent = &self.joints.get(joint.parent as usize)?.rest;
+        let relative = relative_pose(&joint.rest, parent);
+        // Rest has no validity companions. Failed conversion cannot supply an identity pose.
+        (pose_flags(&relative) & 3 == 3).then(|| pose_components(&relative))
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn same_definition(&self, other: &Self) -> bool {
+        self.reference_version == other.reference_version
+            && self.joints.len() == other.joints.len()
+            && self
+                .joints
+                .iter()
+                .zip(&other.joints)
+                .enumerate()
+                .all(|(i, (a, b))| {
+                    a.id == b.id
+                        && a.parent == b.parent
+                        && a.name == b.name
+                        && self.rest_components(i) == other.rest_components(i)
+                })
+    }
+}
+
 fn relative_pose(pose: &Pose, parent: &Pose) -> Pose {
     let norm = parent.orientation.iter().map(|v| v * v).sum::<f32>().sqrt();
     let [x, y, z, w] = parent.orientation.map(|v| v / norm);
@@ -613,7 +636,7 @@ fn pose_flags(p: &Pose) -> u16 {
     }
     flags
 }
-pub fn pose_value(p: &Pose) -> Value {
+fn pose_components(p: &Pose) -> [f64; 7] {
     let flags = pose_flags(p);
     let position = if flags & 2 != 0 { p.position } else { [0.; 3] };
     let orientation = if flags & 1 != 0 {
@@ -626,13 +649,13 @@ pub fn pose_value(p: &Pose) -> Value {
         .map(|v| (*v as f64).powi(2))
         .sum::<f64>()
         .sqrt();
-    Value::Numbers(
-        position
-            .iter()
-            .map(|v| *v as f64)
-            .chain(orientation.iter().map(|v| *v as f64 / norm))
-            .collect(),
-    )
+    let [x, y, z] = position.map(f64::from);
+    let [qx, qy, qz, qw] = orientation.map(|v| f64::from(v) / norm);
+    [x, y, z, qx, qy, qz, qw]
+}
+
+pub fn pose_value(p: &Pose) -> Value {
+    Value::Numbers(pose_components(p).to_vec())
 }
 
 #[cfg(test)]

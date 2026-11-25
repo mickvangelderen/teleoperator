@@ -323,6 +323,34 @@ impl Hub {
             }
         }
     }
+    /// The OpenXR change counter requests a reread. Publish a new protocol
+    /// revision only when the reference, topology or advertised rest values change.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn retain_skeleton(
+        &self,
+        acquired_at: i64,
+        reference_version: u32,
+        joints: Vec<body::Joint>,
+    ) -> Option<Arc<Skeleton>> {
+        let mut definition = Skeleton {
+            acquired_at,
+            reference_version,
+            joints,
+            version: 0,
+        };
+        if !definition.valid() {
+            return None;
+        }
+        let mut current = self.skeleton.lock().unwrap();
+        if let Some(previous) = current.as_ref().filter(|s| s.same_definition(&definition)) {
+            return Some(previous.clone());
+        }
+        definition.version = self.next_skeleton_version();
+        let definition = Arc::new(definition);
+        *current = Some(definition.clone());
+        Some(definition)
+    }
+
     pub fn next_skeleton_version(&self) -> u64 {
         self.next_skeleton.fetch_add(1, Ordering::SeqCst)
     }
@@ -551,6 +579,42 @@ pub async fn synthetic(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_native_skeleton_refreshes_only_revise_changed_definitions() {
+        let hub = Hub::new("test");
+        let mut joints = body::synthetic_skeleton().joints.clone();
+        // Use exactly representable positions so a change of skeleton coordinates
+        // preserves every advertised parent-relative transform.
+        for j in &mut joints {
+            j.rest.position = [0.; 3];
+        }
+        let first = hub.retain_skeleton(100, 1, joints.clone()).unwrap();
+        for j in &mut joints {
+            j.rest.position[1] += 16.;
+        }
+        for time in 101..149 {
+            let same = hub.retain_skeleton(time, 1, joints.clone()).unwrap();
+            assert!(Arc::ptr_eq(&first, &same));
+        }
+
+        joints[1].rest.position[0] += 0.0001;
+        let changed = hub.retain_skeleton(149, 1, joints.clone()).unwrap();
+        assert_eq!(changed.version, first.version.wrapping_add(1));
+        assert_eq!(changed.acquired_at, 149);
+        // The old and new parents have identical poses. Only the topology changes.
+        joints[3].parent = 0;
+        let reparented = hub.retain_skeleton(150, 1, joints.clone()).unwrap();
+        assert_eq!(reparented.version, changed.version.wrapping_add(1));
+        let recentered = hub.retain_skeleton(151, 2, joints.clone()).unwrap();
+        assert_eq!(recentered.version, reparented.version.wrapping_add(1));
+
+        joints[2].parent = 2;
+        assert!(hub.retain_skeleton(152, 2, joints).is_none());
+        assert!(Arc::ptr_eq(
+            hub.skeleton.lock().unwrap().as_ref().unwrap(),
+            &recentered
+        ));
+    }
     #[test]
     fn clock_conversion_preserves_actual_returned_time_and_checks_signed_limits() {
         let clock = ClockMapping {
