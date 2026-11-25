@@ -26,7 +26,11 @@ pub struct PreparedSend {
 enum Submission {
     Control,
     Clock,
-    Publication(Arc<Mutex<PublicationState>>, Candidate),
+    Publication(
+        Arc<Mutex<PublicationState>>,
+        Candidate,
+        Option<PollDelivery>,
+    ),
 }
 
 /// A fresh instance is required after connection loss or a capability epoch change.
@@ -122,7 +126,22 @@ impl ServerPeer {
         bytes: &[u8],
         received_at: u64,
         processed_at: u64,
-        admit: impl FnMut(&Request) -> Result<()>,
+        mut admit: impl FnMut(&Request) -> Result<()>,
+    ) -> Result<()> {
+        self.receive_admitted_at(channel, bytes, received_at, processed_at, |request| {
+            admit(request).map(|()| processed_at)
+        })
+    }
+
+    /// A host that spends time checking source data can timestamp acceptance after
+    /// admission completes. Live timing updates still use the processing timestamp.
+    pub fn receive_admitted_at(
+        &mut self,
+        channel: Channel,
+        bytes: &[u8],
+        received_at: u64,
+        processed_at: u64,
+        admit: impl FnMut(&Request) -> Result<u64>,
     ) -> Result<()> {
         if self.closed || self.closing {
             return Err("Peer has ended".into());
@@ -162,7 +181,7 @@ impl ServerPeer {
             };
             let replies = self
                 .session
-                .handle_with_source(message, processed_at, admit)?;
+                .handle_admitted_at(message, processed_at, admit)?;
             self.enqueue(replies)?;
             if let Some(request) = updated.and_then(|id| self.session.active.get(&id)) {
                 self.events
@@ -284,12 +303,29 @@ impl ServerPeer {
         result
     }
 
+    /// End the entire session with one final reliable notice. Complete any
+    /// outstanding token before calling. After submitting the notice, drain the
+    /// reliable transport before closing the connection.
+    pub fn at_capacity(&mut self) -> Result<()> {
+        if self.closed || self.closing || !self.advertised || self.pending.is_some() {
+            return Err(
+                "Capacity termination requires an active peer with no outstanding send".into(),
+            );
+        }
+        self.closing = true;
+        self.session.clear();
+        self.clocks.clear();
+        self.events.clear();
+        self.controls.push_back(encode(&Message::AtCapacity));
+        Ok(())
+    }
+
     pub fn close(&mut self) {
         self.closed = true;
         self.selected = false;
         self.advertised = false;
         self.session.negotiated = false;
-        self.session.active.clear();
+        self.session.clear();
         self.controls.clear();
         self.clocks.clear();
         self.pending.take();
@@ -307,14 +343,10 @@ impl ServerPeer {
 
     /// Zero means the host can send now. An outstanding submission must be completed first.
     pub fn next_deadline(&self) -> Option<u64> {
-        self.deadline_on([true, true], |slot| slot)
+        self.deadline_on([true, true])
     }
 
-    pub(crate) fn deadline_on(
-        &self,
-        open: [bool; 2],
-        deadline: impl Fn(u64) -> u64,
-    ) -> Option<u64> {
+    pub(crate) fn deadline_on(&self, open: [bool; 2]) -> Option<u64> {
         if self.pending.is_some() || self.closed {
             return None;
         }
@@ -329,8 +361,10 @@ impl ServerPeer {
                 let p = s.publication.lock().unwrap();
                 if p.error.is_some() {
                     Some(0)
+                } else if p.polled {
+                    p.ready.as_ref().map(|_| 0)
                 } else {
-                    p.next_wake().map(&deadline)
+                    p.next_wake()
                 }
             })
             .min()
@@ -339,15 +373,10 @@ impl ServerPeer {
     /// Call at transport readiness. now becomes T3 for a clock response. Only one send
     /// may be outstanding. Complete it with submitted before preparing another message.
     pub fn prepare(&mut self, now: u64) -> Result<Option<PreparedSend>> {
-        self.prepare_on(now, [true, true], |slot| slot)
+        self.prepare_on(now, [true, true])
     }
 
-    pub(crate) fn prepare_on(
-        &mut self,
-        now: u64,
-        open: [bool; 2],
-        deadline: impl Fn(u64) -> u64,
-    ) -> Result<Option<PreparedSend>> {
+    pub(crate) fn prepare_on(&mut self, now: u64, open: [bool; 2]) -> Result<Option<PreparedSend>> {
         if now == u64::MAX {
             return Err("Reserved send timestamp".into());
         }
@@ -395,11 +424,14 @@ impl ServerPeer {
                         return None;
                     }
                     let mut state = sub.publication.lock().unwrap();
-                    if state.next_wake().is_none_or(|slot| deadline(slot) > now)
-                        || !state.opportunity(now)
-                    {
-                        return None;
-                    }
+                    let delivery = if state.polled {
+                        Some(state.ready.take()?)
+                    } else {
+                        if !state.opportunity(now) {
+                            return None;
+                        }
+                        None
+                    };
                     let mut candidate = state.candidate()?;
                     self.publication_cursor = id;
                     let body = std::mem::take(&mut candidate.body);
@@ -407,7 +439,7 @@ impl ServerPeer {
                     Some((
                         channel,
                         bytes,
-                        Submission::Publication(sub.publication.clone(), candidate),
+                        Submission::Publication(sub.publication.clone(), candidate, delivery),
                     ))
                 })
         } else {
@@ -429,6 +461,18 @@ impl ServerPeer {
     /// Failed reliable control submissions remain at the front of the queue. A skipped
     /// publication consumes its opportunity, but consumes no sequence or ACK history.
     pub fn submitted(&mut self, token: u64, success: bool) -> Result<()> {
+        self.finish_submission(token, success, None)
+    }
+
+    /// Timestamp successful transport handoff to learn this outgoing queue's delay.
+    pub fn submitted_at(&mut self, token: u64, success: bool, now: u64) -> Result<()> {
+        if now == u64::MAX {
+            return Err("Reserved submission timestamp".into());
+        }
+        self.finish_submission(token, success, Some(now))
+    }
+
+    fn finish_submission(&mut self, token: u64, success: bool, now: Option<u64>) -> Result<()> {
         if !self
             .pending
             .as_ref()
@@ -454,8 +498,11 @@ impl ServerPeer {
                     }
                 }
                 Submission::Clock => {}
-                Submission::Publication(state, candidate) => {
-                    state.lock().unwrap().submitted(candidate)
+                Submission::Publication(state, candidate, delivery) => {
+                    state.lock().unwrap().submitted(candidate);
+                    if let (Some(delivery), Some(now)) = (delivery, now) {
+                        delivery.submitted(now);
+                    }
                 }
             }
         }

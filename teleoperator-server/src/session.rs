@@ -49,6 +49,14 @@ impl Session {
         now: u64,
         mut source: impl FnMut(&Request) -> Result<()>,
     ) -> Result<Vec<Message>> {
+        self.handle_admitted_at(message, now, |request| source(request).map(|()| now))
+    }
+    pub(crate) fn handle_admitted_at(
+        &mut self,
+        message: Message,
+        now: u64,
+        mut admit_source: impl FnMut(&Request) -> Result<u64>,
+    ) -> Result<Vec<Message>> {
         if now == u64::MAX {
             return Err("Reserved processing timestamp".into());
         }
@@ -85,7 +93,6 @@ impl Session {
                     .capabilities
                     .validate_request(&request)
                     .and_then(|size| {
-                        self.admit(request.timing(), now)?;
                         if request.bundles.len() > 1024 {
                             return Err("Bundle resource limit".into());
                         }
@@ -96,19 +103,29 @@ impl Session {
                         {
                             return Err("Subscription limit".into());
                         }
-                        source(&request)
+                        let accepted_at = admit_source(&request)?;
+                        if accepted_at < now || accepted_at == u64::MAX {
+                            return Err("Invalid source admission timestamp".into());
+                        }
+                        self.admit(request.timing(), accepted_at)?;
+                        Ok(accepted_at)
                     });
-                if let Err(reason) = validation {
-                    return Ok(vec![Message::Rejected {
-                        id,
-                        reason: Some(reason),
-                    }]);
-                }
-                self.active.insert(id, Subscription::new(request, now));
+                let accepted_at = match validation {
+                    Ok(at) => at,
+                    Err(reason) => {
+                        return Ok(vec![Message::Rejected {
+                            id,
+                            reason: Some(reason),
+                        }]);
+                    }
+                };
+                self.remove(id);
+                self.active
+                    .insert(id, Subscription::new(request, accepted_at));
                 Ok(vec![Message::Accepted { id }])
             }
             Message::Unsubscribe { id } => {
-                self.active.remove(&id);
+                self.remove(id);
                 Ok(vec![Message::Ended {
                     id,
                     reason: "Unsubscribed".into(),
@@ -155,9 +172,18 @@ impl Session {
             sub.publication.lock().unwrap().acknowledge(sequence);
         }
     }
+    fn remove(&mut self, id: u32) -> Option<Subscription> {
+        let sub = self.active.remove(&id)?;
+        sub.publication.lock().unwrap().retired = true;
+        Some(sub)
+    }
+    pub(crate) fn clear(&mut self) {
+        for sub in std::mem::take(&mut self.active).into_values() {
+            sub.publication.lock().unwrap().retired = true;
+        }
+    }
     pub fn end(&mut self, id: u32, reason: &str) -> Vec<Message> {
-        self.active
-            .remove(&id)
+        self.remove(id)
             .map(|_| {
                 vec![Message::Ended {
                     id,

@@ -105,6 +105,11 @@ impl Server {
     pub fn invalidate(&mut self, id: Num) -> JsResult<()> {
         check(check(self.0.server_mut())?.invalidate(decode(id.into())?))
     }
+    /// Queue the final reliable notice. On Closed, drain the transport before closing it.
+    #[wasm_bindgen(js_name=atCapacity)]
+    pub fn at_capacity(&mut self) -> JsResult<()> {
+        check(check(self.0.server_mut())?.at_capacity())
+    }
     pub fn close(&mut self) {
         if let Peer::Server(s) = &mut self.0 {
             s.close()

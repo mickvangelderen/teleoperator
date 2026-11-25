@@ -180,4 +180,6 @@ def event(e):
                      clock_update=("observed", "aligned", "origin_changed")[e.clock_update])
     if e.tag == 10:
         return Event("delivery_lead", id=e.id, lead_ns=optional(e.delivery_lead_ns))
+    if e.tag == 12:
+        return Event("at_capacity", retry_after_ns=e.delay_ns)
     raise ValueError("Unknown native event tag")

@@ -1,0 +1,434 @@
+//! Deadlines for a serial device polling loop. The host owns the timer, device
+//! queries and membership notifications. All times use its monotonic nanosecond clock.
+use crate::{EncodedAcquisition, PublicationState, Result, Subscription};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+pub const MIN_SLEEP_NS: u64 = 1_000_000;
+
+#[derive(Debug, Default)]
+struct Estimate(VecDeque<u64>);
+impl Estimate {
+    fn observe(&mut self, elapsed: u64) {
+        if self.0.len() == 3 {
+            self.0.pop_front();
+        }
+        self.0.push_back(elapsed);
+    }
+    fn maximum(&self, initial: u64) -> u64 {
+        self.0.iter().copied().max().unwrap_or(initial)
+    }
+}
+
+/// Shared by all peers and polling loops of one operator.
+#[derive(Clone, Default)]
+pub struct PollingDomain(Arc<Mutex<DomainState>>);
+#[derive(Default)]
+struct DomainState {
+    next_connection: u64,
+    epoch: u64,
+    draining: Option<u64>,
+}
+impl PollingDomain {
+    /// Call at connection establishment. The callback wakes the connection's transport
+    /// owner to deliver its final AtCapacity notice and close both channels.
+    pub fn establish(&self, at_capacity: impl Fn() + Send + Sync + 'static) -> PollingConnection {
+        let mut domain = self.0.lock().unwrap();
+        let order = domain.next_connection;
+        domain.next_connection = order.checked_add(1).expect("Connection order exhausted");
+        PollingConnection(Arc::new(Connection {
+            domain: self.clone(),
+            order,
+            ending: AtomicBool::new(false),
+            at_capacity: Box::new(at_capacity),
+            queues: Default::default(),
+        }))
+    }
+}
+
+#[derive(Clone)]
+pub struct PollingConnection(Arc<Connection>);
+struct Connection {
+    domain: PollingDomain,
+    order: u64,
+    ending: AtomicBool,
+    at_capacity: Box<dyn Fn() + Send + Sync>,
+    queues: [Mutex<Estimate>; 2],
+}
+impl PollingConnection {
+    /// Call when the entire transport has closed. Any further eviction must use
+    /// observations made after this point, including on other loops of this operator.
+    pub fn closed(&self) {
+        self.0.ending.store(true, Ordering::Release);
+        let mut domain = self.0.domain.0.lock().unwrap();
+        if domain.draining == Some(self.0.order) {
+            domain.draining = None;
+            domain.epoch = domain
+                .epoch
+                .checked_add(1)
+                .expect("Capacity epoch exhausted");
+        }
+    }
+    pub(crate) fn ending(&self) -> bool {
+        self.0.ending.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Default)]
+struct Overload {
+    epoch: u64,
+    next_pass: u64,
+    outcomes: BTreeMap<u64, bool>,
+    members: BTreeMap<u64, (PollingConnection, Weak<Mutex<PublicationState>>)>,
+}
+
+impl Overload {
+    fn begin_pass(&mut self) -> u64 {
+        self.next_pass = self
+            .next_pass
+            .checked_add(1)
+            .expect("Polling passes exhausted");
+        self.next_pass
+    }
+
+    // Eight of the last twelve observed passes must miss. A single delayed
+    // wake cannot evict a connection merely because it affected many streams.
+    fn observation(&mut self, source: &PollingConnection, epoch: u64, pass: u64, missed: bool) {
+        let mut domain = source.0.domain.0.lock().unwrap();
+        if domain.draining.is_some() || domain.epoch != epoch || source.ending() {
+            return;
+        }
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.outcomes.clear();
+        }
+        *self.outcomes.entry(pass).or_default() |= missed;
+        if self.outcomes.len() > 12 {
+            self.outcomes.pop_first();
+        }
+        if self.outcomes.values().filter(|m| **m).count() < 8 {
+            return;
+        }
+        let victim = self
+            .members
+            .values()
+            .filter(|(conn, state)| {
+                !conn.ending()
+                    && state.upgrade().is_some_and(|p| {
+                        let p = p.lock().unwrap();
+                        !p.retired && p.error.is_none()
+                    })
+            })
+            .map(|(conn, _)| conn)
+            .max_by_key(|conn| conn.0.order);
+        if let Some(victim) = victim {
+            victim.0.ending.store(true, Ordering::Release);
+            domain.draining = Some(victim.0.order);
+            self.outcomes.clear();
+            drop(domain);
+            (victim.0.at_capacity)();
+        }
+    }
+}
+
+struct Demand {
+    state: Arc<Mutex<PublicationState>>,
+    connection: PollingConnection,
+    queue: usize,
+    duration: Estimate,
+}
+
+/// One instance per serial polling loop, shared across all contributing connections.
+#[derive(Default)]
+pub struct PollingLoop {
+    demands: BTreeMap<u64, Demand>,
+    allowance: Estimate,
+    overload: Arc<Mutex<Overload>>,
+}
+
+pub struct PollQuery {
+    pub key: u64,
+    state: Arc<Mutex<PublicationState>>,
+    revision: u64,
+    pub slot: u64,
+    pub target: u64,
+    pass: u64,
+    deadline: i128,
+    start: i128,
+    started: u64,
+    duration: u64,
+    epoch: u64,
+}
+
+pub struct PollPlan {
+    queries: VecDeque<PollQuery>,
+    visited: bool,
+    allowance: u64,
+}
+fn clock(time: i128) -> u64 {
+    time.max(0) as u64
+}
+
+impl PollPlan {
+    /// First timer deadline. Rebuild the plan whenever membership or timing changes.
+    pub fn wake(&self) -> Option<u64> {
+        self.queries
+            .front()
+            .map(|q| clock(q.start - self.allowance as i128))
+    }
+}
+
+pub enum PollStep {
+    Idle,
+    WaitUntil(u64),
+    Skipped,
+    Query(PollQuery),
+}
+
+impl PollQuery {
+    fn applies(&self, demand: &Demand, state: &PublicationState) -> bool {
+        !demand.connection.ending()
+            && Arc::ptr_eq(&self.state, &demand.state)
+            && !state.retired
+            && state.error.is_none()
+            && state.schedule_revision == self.revision
+            && state.next_wake() == Some(self.slot)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PollDelivery {
+    pass: u64,
+    connection: PollingConnection,
+    queue: usize,
+    overload: Arc<Mutex<Overload>>,
+    epoch: u64,
+    deadline: i128,
+    slot: u64,
+    acquired_at: u64,
+}
+impl std::fmt::Debug for PollDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PollDelivery")
+            .field("slot", &self.slot)
+            .finish_non_exhaustive()
+    }
+}
+impl PollDelivery {
+    pub(crate) fn submitted(self, now: u64) {
+        if let Some(delay) = now.checked_sub(self.acquired_at) {
+            self.connection.0.queues[self.queue]
+                .lock()
+                .unwrap()
+                .observe(delay);
+        }
+        // Acquisitions already past the slot counted at completion. For the rest,
+        // a missed publication counts only if polling also missed its own deadline.
+        if self.acquired_at <= self.slot {
+            let missed = now > self.slot && self.acquired_at as i128 > self.deadline;
+            self.overload.lock().unwrap().observation(
+                &self.connection,
+                self.epoch,
+                self.pass,
+                missed,
+            );
+        }
+    }
+}
+
+impl PollingLoop {
+    /// The host's key identifies one source lease (including its connection).
+    pub fn insert(&mut self, key: u64, sub: &Subscription, connection: &PollingConnection) {
+        sub.publication.lock().unwrap().polled = true;
+        self.overload
+            .lock()
+            .unwrap()
+            .members
+            .insert(key, (connection.clone(), Arc::downgrade(&sub.publication)));
+        self.demands.insert(
+            key,
+            Demand {
+                state: sub.publication.clone(),
+                connection: connection.clone(),
+                queue: usize::from(sub.request.channel - 1),
+                duration: Estimate::default(),
+            },
+        );
+    }
+    pub fn remove(&mut self, key: u64) {
+        self.demands.remove(&key);
+        let mut overload = self.overload.lock().unwrap();
+        overload.members.remove(&key);
+        if overload.members.is_empty() {
+            overload.outcomes.clear();
+        }
+    }
+
+    /// Observe expiry only; an interruption by changed demand has no timer sample.
+    pub fn woke(&mut self, scheduled: u64, now: u64) {
+        if let Some(late) = now.checked_sub(scheduled) {
+            self.allowance.observe(late);
+        }
+    }
+
+    pub fn plan(&self) -> PollPlan {
+        let pass = self.overload.lock().unwrap().begin_pass();
+        let mut queries: Vec<_> = self
+            .demands
+            .iter()
+            .filter_map(|(&key, demand)| {
+                if demand.connection.ending() {
+                    return None;
+                }
+                // Do not nest the domain and publication locks.
+                let epoch = demand.connection.0.domain.0.lock().unwrap().epoch;
+                let delay = demand.connection.0.queues[demand.queue]
+                    .lock()
+                    .unwrap()
+                    .maximum(0);
+                let state = demand.state.lock().unwrap();
+                if state.retired || state.error.is_some() {
+                    return None;
+                }
+                let slot = state.next_wake()?;
+                Some(PollQuery {
+                    pass,
+                    key,
+                    state: demand.state.clone(),
+                    revision: state.schedule_revision,
+                    slot,
+                    target: state.timing().target_at(slot)?,
+                    deadline: slot as i128 - delay as i128,
+                    duration: demand.duration.maximum(0),
+                    start: 0,
+                    started: 0,
+                    epoch,
+                })
+            })
+            .collect();
+        queries.sort_by_key(|q| (q.deadline, q.key));
+        let mut next_start = i128::MAX;
+        for q in queries.iter_mut().rev() {
+            q.start = q.deadline.min(next_start) - q.duration as i128;
+            next_start = q.start;
+        }
+        PollPlan {
+            queries: queries.into(),
+            visited: false,
+            allowance: self.allowance.maximum(MIN_SLEEP_NS),
+        }
+    }
+
+    /// Recheck the clock just before each query. A subscription appears at most once in a pass.
+    pub fn next(&mut self, plan: &mut PollPlan, now: u64) -> PollStep {
+        while let Some(q) = plan.queries.front() {
+            let Some(demand) = self.demands.get(&q.key) else {
+                plan.queries.pop_front();
+                continue;
+            };
+            let mut state = demand.state.lock().unwrap();
+            if !q.applies(demand, &state) {
+                plan.queries.pop_front();
+                continue;
+            }
+            if q.start > now as i128 + MIN_SLEEP_NS as i128 {
+                if plan.visited {
+                    // A fast stream served in this batch can have another slot before
+                    // this slower stream. Include it when choosing the next timer.
+                    return PollStep::Idle;
+                }
+                let wake = clock(q.start - plan.allowance as i128);
+                // An allowance larger than the threshold can wake us well before
+                // the start. Wait for the execution window without spinning.
+                let wake = if wake > now {
+                    wake
+                } else {
+                    clock(q.start - MIN_SLEEP_NS as i128)
+                };
+                return PollStep::WaitUntil(wake);
+            }
+            plan.visited = true;
+            let mut q = plan.queries.pop_front().unwrap();
+            if now as i128 + q.duration as i128 > q.deadline {
+                // A queue delay alone can make a deadline impossible when the slot
+                // first becomes eligible. That skip is no evidence of device overload.
+                let queue_only = state.eligible_since as i128 + q.duration as i128 > q.deadline
+                    && now as i128 + q.duration as i128 <= q.slot as i128;
+                state.advance(q.slot, now);
+                drop(state);
+                if !queue_only {
+                    self.overload.lock().unwrap().observation(
+                        &demand.connection,
+                        q.epoch,
+                        q.pass,
+                        true,
+                    );
+                }
+                return PollStep::Skipped;
+            }
+            q.started = now;
+            return PollStep::Query(q);
+        }
+        PollStep::Idle
+    }
+
+    /// Hand the acquired values to the connection immediately. The sender wakes
+    /// through the host's normal source-update signal. A schedule change during a
+    /// query invalidates that result even if the new phase gives the same slot.
+    pub fn complete(&mut self, q: PollQuery, acquisition: Result<EncodedAcquisition>, now: u64) {
+        let Some(demand) = self.demands.get_mut(&q.key) else {
+            return;
+        };
+        let mut state = demand.state.lock().unwrap();
+        if !q.applies(demand, &state) {
+            return;
+        }
+        state.advance(q.slot, now);
+        let acquisition = match acquisition {
+            Ok(a) => a,
+            Err(e) => {
+                state.error = Some(e);
+                return;
+            }
+        };
+        let acquired_at = acquisition.acquired_at;
+        if acquired_at > now {
+            state.error = Some("Acquisition exceeds current clock".into());
+            return;
+        }
+        if let Some(duration) = acquired_at.checked_sub(q.started) {
+            demand.duration.observe(duration);
+        }
+        state.observe(acquisition);
+        if !state.has_values_to_send() {
+            state.ready = None;
+            return;
+        }
+        state.ready = Some(PollDelivery {
+            pass: q.pass,
+            connection: demand.connection.clone(),
+            queue: demand.queue,
+            overload: self.overload.clone(),
+            epoch: q.epoch,
+            deadline: q.deadline,
+            slot: q.slot,
+            acquired_at,
+        });
+        drop(state);
+        if acquired_at > q.slot {
+            self.overload
+                .lock()
+                .unwrap()
+                .observation(&demand.connection, q.epoch, q.pass, true);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "polling_tests.rs"]
+mod tests;

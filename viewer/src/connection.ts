@@ -26,6 +26,9 @@ export const initialState = (): State => ({
 
 export const MAX_UNRELIABLE_BACKLOG = 4096; // Small ACK/probe backlog; never queue protocol messages locally.
 export type PublishResult = { kind: "pending" | "timing"; id: number } | { kind: "error"; reason: string };
+// Connection objects are single-use. A retry to the same operator can come
+// from a newly constructed Connection before the previous backoff has elapsed.
+const capacityRetryAt = new Map<string | undefined, number>();
 let nextConnectionId = 1;
 export class Connection {
   private readonly id = nextConnectionId++;
@@ -51,6 +54,7 @@ export class Connection {
     protocol: "xrop",
   });
   private deadline?: ReturnType<typeof setTimeout>;
+  private closeTimer?: ReturnType<typeof setTimeout>;
   private stopped = false;
   private clockTimer?: ReturnType<typeof setInterval>;
   private deliveryTimer?: ReturnType<typeof setInterval>;
@@ -58,6 +62,24 @@ export class Connection {
 
   async connect(address?: string, onHealthy?: (health: unknown) => void) {
     if (this.stopped || this.state.status !== "Disconnected") return;
+    const now = performance.now();
+    for (const [operator, until] of capacityRetryAt) if (until <= now) capacityRetryAt.delete(operator);
+    const retryAt = capacityRetryAt.get(address);
+    this.state.status = "Connecting";
+    if (retryAt !== undefined) {
+      this.state.detail = "Waiting to reconnect after the operator reached capacity…";
+      this.emit();
+      await new Promise<void>(resolve => {
+        const finish = () => {
+          clearTimeout(timer);
+          this.abort.signal.removeEventListener("abort", finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, Math.ceil(retryAt - now));
+        this.abort.signal.addEventListener("abort", finish, { once: true });
+      });
+      if (this.stopped) return;
+    }
     profiler.resetConnectionMetrics();
     const headers: Record<string, string> = address ? { "X-Operator-Address": address } : {};
     void fetch("/api/health", { headers, signal: this.abort.signal }).then(r => r.ok ? r.json() : null).then(data => {
@@ -66,7 +88,6 @@ export class Connection {
       this.state.source = typeof data.source === "string" ? data.source : "unknown";
       this.emit();
     }).catch(() => {});
-    this.state.status = "Connecting";
     this.state.detail = "Opening a WebRTC connection…";
     this.emit();
     this.deadline = setTimeout(
@@ -83,7 +104,7 @@ export class Connection {
         ) &&
         !this.stopped
       )
-        this.fail(
+        this.awaitReliableClose(
           "The device connection closed. Reconnect to start a new handshake.",
         );
     };
@@ -106,11 +127,13 @@ export class Connection {
         this.emit();
       };
       channel.onclose = () => {
-        if (!this.stopped)
-          this.fail(`${name} channel closed. Reconnect to try again.`);
+        if (this.stopped) return;
+        const reason = `${name} channel closed. Reconnect to try again.`;
+        if (name === "control") this.fail(reason);
+        else this.awaitReliableClose(reason);
       };
       channel.onerror = () => {
-        if (!this.stopped) this.fail(`${name} channel failed.`);
+        if (!this.stopped) this.awaitReliableClose(`${name} channel failed.`);
       };
       channel.onmessage = (event) => {
         if (this.stopped) return;
@@ -127,6 +150,11 @@ export class Connection {
           profiler.transfer("received", bytes.length, arrivedAt);
           if (name === "control") {
             const packet = this.session.control(bytes, arrivedAt, () => performance.now());
+            if (this.session.capacityBackoffMs !== undefined) {
+              capacityRetryAt.set(address, arrivedAt + this.session.capacityBackoffMs);
+              this.fail(this.session.detail);
+              return;
+            }
             receivedPublication = packet !== null;
             if (packet) profiler.trackingArrival(packet.id, `${this.id}:${this.session.active.get(packet.id)?.generation}`, bytes.length, arrivedAt);
             for (const [id, previous] of this.replacements) {
@@ -217,7 +245,14 @@ export class Connection {
     }
   }
 
+  // A tracking-channel or peer close can arrive before the reliable channel
+  // dispatches its final ordered message. Stop sending while it drains.
+  private awaitReliableClose(reason: string) {
+    this.closeTimer ??= setTimeout(() => this.fail(reason), 2_000);
+  }
+
   private flush(): boolean {
+    if (this.closeTimer !== undefined) return false;
     while (!this.stopped) {
       const next = this.session.nextSendSize();
       if (!next) return true;
@@ -339,6 +374,7 @@ export class Connection {
     void this.recording?.stop();
     this.abort.abort();
     clearTimeout(this.deadline);
+    clearTimeout(this.closeTimer);
     clearInterval(this.clockTimer);
     clearInterval(this.deliveryTimer);
     this.pc.close();

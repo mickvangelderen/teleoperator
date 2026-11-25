@@ -233,6 +233,7 @@ fn independent_control_and_publication_vectors() {
                 id: id(),
                 timing: timing(v),
             },
+            14 => Message::AtCapacity,
             tag => panic!("Unexpected record {tag}"),
         };
         let expected = hex(record["hex"].as_str().unwrap());
@@ -243,7 +244,8 @@ fn independent_control_and_publication_vectors() {
             "{}",
             record["name"]
         );
-        if matches!(expected[0], 2 | 3 | 5 | 6 | 8) {
+        if matches!(expected[0], 2 | 3 | 5 | 6 | 8 | 14) {
+            assert!(decode_client(&expected).is_err());
             assert_eq!(decode_server(&expected).unwrap(), message);
             for end in 0..expected.len() {
                 assert!(decode_server(&expected[..end]).is_err());
@@ -461,6 +463,15 @@ fn sequence_and_time_arithmetic_matches_v1_examples() {
         assert_eq!(
             next.and_then(|at| t.target_at(at)),
             optional(&v["target_time"])
+        );
+    }
+    for v in fixture()["initial_target_examples"].as_array().unwrap() {
+        let t = timing(v);
+        let slot = t.next_at(number(&v["opportunity_time"]));
+        assert_eq!(slot, optional(&v["first_slot"]));
+        assert_eq!(
+            slot.and_then(|p| t.target_at(p)),
+            optional(&v["requested_target"])
         );
     }
     assert_eq!(counter_delta(1, u64::MAX, 5).unwrap(), 2);

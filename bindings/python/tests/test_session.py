@@ -47,8 +47,11 @@ class WheelTests(unittest.TestCase):
             self.assertEqual(server.poll()[-1].request, req)
             self.assertTrue(transmit(server, client, ORIGIN + 14, 14))
             self.assertEqual(client.poll()[-1].kind, "accepted")
-            server_time = ORIGIN + 100
-            self.assertIsNotNone(server.requested_target(req.id, server_time))
+            accepted = ORIGIN + 13
+            server_time = accepted + (-accepted % req.timing.interval)
+            self.assertEqual(server.next_deadline(), server_time)
+            self.assertEqual(server.requested_target(req.id, accepted), server_time + req.timing.prediction_offset)
+            self.assertIsNone(server.prepare(server_time - 1))
             poses = tuple((float(i), 0., 0., 0., 0., 0., 1.) for i in range(70))
             counter = (1 << 64) - 1
             server.observe(req.id, 0, server_time, None, (poses, (counter,)))
@@ -103,6 +106,19 @@ class WheelTests(unittest.TestCase):
                     client.tick(invalid)
             with self.assertRaises(ProtocolError):
                 client.submitted(0, True)
+
+    def test_capacity_ends_the_session_and_reports_a_positive_retry_delay(self):
+        with Client() as client, Server(body_catalog()) as server:
+            connect(client, server)
+            server.at_capacity()
+            self.assertTrue(transmit(server, client, ORIGIN + 13, 13))
+            [notice] = client.poll()
+            self.assertEqual(notice.kind, "at_capacity")
+            self.assertGreater(notice.retry_after_ns, 0)
+            self.assertEqual(server.poll()[0].kind, "closed")
+            self.assertIsNone(client.next_send_size())
+            with self.assertRaises(ProtocolError):
+                client.start()
 
     def test_source_admission_rejects_an_unavailable_layout(self):
         with Client() as client, Server(body_catalog()) as server:

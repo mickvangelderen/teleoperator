@@ -4,6 +4,7 @@ import { mkdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { setTimeout as pause } from "node:timers/promises";
 import { chromium } from "playwright-core";
+import { checkCapacityRecovery } from "./capacity-browser.mjs";
 
 // Isolated UI validation: no operator server, no connection to a running viewer.
 const port = Number(process.env.VIEWER_TEST_PORT ?? 5174), url = `http://127.0.0.1:${port}`;
@@ -37,6 +38,7 @@ try {
   });
   await page.goto(url);
   await page.waitForFunction(() => document.querySelector("#poses").dataset.assets === "ready");
+  await checkCapacityRecovery(page);
   assert.equal(await page.title(), "Teleoperator protocol");
   assert.equal(await page.locator("header .brand").innerText(), "×\nTeleoperator protocol");
   assert.equal(await page.getByRole("heading", { level: 1 }).count(), 1);

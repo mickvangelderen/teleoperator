@@ -7,7 +7,7 @@ export const MAX_SERVER_MESSAGE = 1_048_576;
 export type ServerMessage =
   | { tag: 2; version: number } | { tag: 3; capabilities: Capabilities }
   | { tag: 5; id: number } | { tag: 6; id: number; reason?: string }
-  | { tag: 8; id: number; reason: string } | { tag: 9; body: Uint8Array };
+  | { tag: 8; id: number; reason: string } | { tag: 9; body: Uint8Array } | { tag: 14 };
 
 export function compatible(kind: number, format: number): boolean {
   if (kind === 1) return format >= 1 && format <= 15;
@@ -141,6 +141,7 @@ export function decodeServer(bytes: Uint8Array): ServerMessage {
     }
     case 8: message = { tag, id: r.u32(), reason: r.string() }; break;
     case 9: message = { tag, body: bytes.slice(r.at) }; r.take(bytes.length - r.at); break;
+    case 14: message = { tag }; break;
     default: throw new Error("Invalid server message tag or direction");
   }
   r.done();

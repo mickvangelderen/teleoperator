@@ -26,6 +26,7 @@ function encoded(message: ServerMessage): Uint8Array {
     } finally { server.free(); }
   }
   if (message.tag === 9) return taggedPublication(message.body);
+  if (message.tag === 14) return Uint8Array.of(14);
   const reason = "reason" in message ? message.reason : undefined;
   const text = reason === undefined ? undefined : new TextEncoder().encode(reason);
   const start = message.tag === 6 ? 6 : 5;

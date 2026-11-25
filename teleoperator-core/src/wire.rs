@@ -314,6 +314,7 @@ pub fn encode(message: &Message) -> Vec<u8> {
             b.push(9);
             b.extend(body);
         }
+        Message::AtCapacity => b.push(14),
         Message::Ended { id, reason } => {
             b.push(8);
             u32_bytes(&mut b, *id);
@@ -402,6 +403,7 @@ pub fn decode_server_with_limit(bytes: &[u8], limit: usize) -> Result<Message> {
             reason: r.string()?,
         },
         9 => Message::Publication(r.take(bytes.len() - 1)?.to_vec()),
+        14 => Message::AtCapacity,
         _ => return Err("Invalid server message tag or direction".into()),
     };
     r.done()?;

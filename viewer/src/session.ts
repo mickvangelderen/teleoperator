@@ -61,6 +61,7 @@ export class Session {
   private nextGeneration = 1;
   private nextId = 1;
   detail = "Negotiating connection…";
+  capacityBackoffMs?: number;
   discarded = 0;
   consumptionTime?: bigint;
   private clockObservations: { delay: bigint; at: number }[] = [];
@@ -192,6 +193,10 @@ export class Session {
     } else if ("Capabilities" in event) {
       this.capabilities = catalog(event.Capabilities);
       this.phase = "ready"; this.detail = "Ready. Select samples to publish.";
+    } else if ("AtCapacity" in event) {
+      this.retire();
+      this.capacityBackoffMs = Number(event.AtCapacity.retry_after_ns) / 1e6;
+      this.detail = "The operator is at capacity. Reconnect to start a new session.";
     } else if ("Accepted" in event) {
       const { id } = event.Accepted, request = this.pending.get(id)!;
       this.pending.delete(id); this.outcome(id, "accepted");

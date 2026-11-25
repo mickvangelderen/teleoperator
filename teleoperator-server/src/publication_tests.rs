@@ -303,8 +303,10 @@ fn independent_timing_initial_targets_updates_and_cached_retries() {
     r.phase = 5;
     r.prediction_offset = 0;
     let mut state = PublicationState::new(&r, 100);
-    assert!(!state.opportunity(101)); // no acquisition yet
+    assert_eq!(state.next_wake(), Some(105)); // a cold source participates immediately
+    assert!(!state.opportunity(101));
     observed(&mut state, vec![vec![0], vec![1], vec![2]], 10);
+    assert!(!state.opportunity(104)); // even a cached acquisition waits for the first slot
     assert!(state.opportunity(105));
     assert!(!state.opportunity(105));
     assert_eq!(state.next_wake(), Some(125));
@@ -337,7 +339,7 @@ fn independent_timing_initial_targets_updates_and_cached_retries() {
 fn independent_reliable_control_outcomes() {
     for case in fixture()["message_outcomes"].as_array().unwrap() {
         let bytes = hex(case["hex"].as_str().unwrap());
-        if case["channel"] != 2 || bytes.first() == Some(&9) {
+        if case["receiver"] == "client" || case["channel"] != 2 || bytes.first() == Some(&9) {
             continue;
         } // publication reception belongs to the client
         let name = case["request"].as_str().unwrap_or("mixed");

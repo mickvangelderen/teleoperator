@@ -1,16 +1,16 @@
 use crate::body::{self, Body, Skeleton};
 use crate::inputs::{self, Input};
-use std::collections::BTreeMap;
-use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
-    },
-    time::Instant,
+use crate::protocol::{
+    MIN_SLEEP_NS, PollPlan, PollQuery, PollStep, PollingConnection, PollingDomain, PollingLoop,
 };
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use std::{collections::BTreeMap, io};
 use tokio::sync::watch;
 
-pub const RATE: f32 = 200.0;
+pub const MAX_SAMPLE_RATE_HZ: f32 = 200.0;
 
 // Protocol indices follow the independent device acquisition operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -31,20 +31,6 @@ impl Group {
 
 pub const SOURCES: [&str; 5] = ["head", "left/aim", "left/grip", "right/aim", "right/grip"];
 
-pub(crate) fn next_deadline(
-    previous: Instant,
-    period: std::time::Duration,
-    now: Instant,
-) -> Instant {
-    let mut next = previous + period;
-    while next <= now {
-        next += period;
-    }
-    next
-}
-
-// A lease observes every acquisition, even while its connection is sending or
-// backpressured. It retains encoded latest state, never a queue of source snapshots.
 struct Demand {
     group: Group,
     request: crate::protocol::Request,
@@ -54,6 +40,7 @@ struct Demand {
 #[derive(Default)]
 struct Demands {
     next_id: u64,
+    planner: PollingLoop,
     entries: BTreeMap<u64, Demand>,
 }
 pub struct SubscriptionSamples {
@@ -62,22 +49,75 @@ pub struct SubscriptionSamples {
 }
 impl Drop for SubscriptionSamples {
     fn drop(&mut self) {
-        self.hub.demands.lock().unwrap().entries.remove(&self.id);
+        let mut demands = self.hub.demands.lock().unwrap();
+        demands.entries.remove(&self.id);
+        demands.planner.remove(self.id);
+        self.hub.reschedule();
     }
 }
-pub(crate) struct Acquisition {
-    pub group: Group,
-    pub target_at: Option<i64>,
-    recipients: Vec<u64>,
+
+/// A pass and its interruptible timer, shared by the synthetic and OpenXR source paths.
+pub(crate) struct Poller<'a> {
+    hub: &'a Hub,
+    revision: u64,
+    plan: Option<PollPlan>,
 }
-impl Acquisition {
-    #[cfg(target_os = "android")]
-    pub fn background(group: Group) -> Self {
+impl<'a> Poller<'a> {
+    pub fn new(hub: &'a Hub) -> Self {
         Self {
-            group,
-            target_at: None,
-            recipients: Vec::new(),
+            hub,
+            revision: 0,
+            plan: None,
         }
+    }
+
+    /// Return to the caller after every wake so device lifecycle commands and shutdown
+    /// are processed even when the polling loop has no active subscriptions.
+    pub fn next(&mut self) -> io::Result<Option<(PollQuery, Group)>> {
+        let mut demands = self.hub.demands.lock().unwrap();
+        let revision = self.hub.schedule_revision.load(Ordering::Acquire);
+        let now = self.hub.now() as u64;
+        let mut sleep = None;
+        if self.plan.is_none() || self.revision != revision {
+            self.revision = revision;
+            let plan = demands.planner.plan();
+            match plan.wake() {
+                None => {
+                    self.plan = None;
+                    drop(demands);
+                    self.hub.deadline.wait(None)?;
+                    return Ok(None);
+                }
+                Some(wake) if wake.saturating_sub(now) > MIN_SLEEP_NS => sleep = Some(wake),
+                _ => {}
+            }
+            self.plan = Some(plan);
+        }
+        if sleep.is_none() {
+            match demands
+                .planner
+                .next(self.plan.as_mut().unwrap(), self.hub.now() as u64)
+            {
+                PollStep::Idle => self.plan = None,
+                PollStep::Skipped => {}
+                PollStep::WaitUntil(wake) => sleep = Some(wake),
+                PollStep::Query(query) => {
+                    let group = demands.entries[&query.key].group;
+                    return Ok(Some((query, group)));
+                }
+            }
+        }
+        drop(demands);
+        if let Some(wake) = sleep {
+            if self.hub.deadline.wait(Some(wake))? {
+                let actual = self.hub.now() as u64;
+                let mut demands = self.hub.demands.lock().unwrap();
+                if self.revision == self.hub.schedule_revision.load(Ordering::Acquire) {
+                    demands.planner.woke(wake, actual);
+                }
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -122,15 +162,14 @@ pub struct Sample {
 }
 
 pub struct Hub {
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    started: Instant,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(crate) clock_origin: u64,
+    clock_origin: u64,
+    pub(crate) deadline: crate::deadline::Deadline,
+    schedule_revision: AtomicU64,
+    pub(crate) polling_domain: PollingDomain,
     pub source: &'static str,
     pub available: AtomicBool,
     pub initialized: AtomicBool,
     pub body_supported: AtomicBool,
-    pub resumed_at: AtomicI64,
     pub skeleton: Mutex<Option<Arc<Skeleton>>>,
     pub body_fidelity: AtomicBool,
     pub body_calibration: AtomicBool,
@@ -140,6 +179,7 @@ pub struct Hub {
     pub reference_version: Mutex<u32>,
     latest: Mutex<BTreeMap<Group, Arc<Sample>>>,
     next_sample: AtomicU64,
+    #[cfg(any(target_os = "android", test))]
     observed_inputs: Mutex<Vec<Input>>,
     pub updates: watch::Sender<()>,
     demands: Mutex<Demands>,
@@ -147,16 +187,16 @@ pub struct Hub {
 
 impl Hub {
     pub fn new(source: &'static str) -> Arc<Self> {
+        let clock_origin = crate::deadline::now();
         Arc::new(Self {
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            started: Instant::now(),
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            clock_origin: crate::deadline::now(),
+            clock_origin,
+            deadline: crate::deadline::Deadline::new(clock_origin).expect("Acquisition timer"),
+            schedule_revision: AtomicU64::new(0),
+            polling_domain: PollingDomain::default(),
             source,
             available: AtomicBool::new(false),
             initialized: AtomicBool::new(source == "none"),
             body_supported: AtomicBool::new(false),
-            resumed_at: AtomicI64::new(0),
             skeleton: Mutex::new(None),
             body_fidelity: AtomicBool::new(false),
             body_calibration: AtomicBool::new(false),
@@ -165,6 +205,7 @@ impl Hub {
             reference_version: Mutex::new(1),
             latest: Mutex::new(BTreeMap::new()),
             next_sample: AtomicU64::new(1),
+            #[cfg(any(target_os = "android", test))]
             observed_inputs: Mutex::new(Vec::new()),
             updates: watch::channel(()).0,
             demands: Mutex::new(Demands::default()),
@@ -174,14 +215,7 @@ impl Hub {
         self: &Arc<Self>,
         subscription: &crate::protocol::Subscription,
         catalog: &crate::publication::Catalog,
-    ) -> SubscriptionSamples {
-        self.subscribe_at(subscription, catalog, self.now())
-    }
-    fn subscribe_at(
-        self: &Arc<Self>,
-        subscription: &crate::protocol::Subscription,
-        catalog: &crate::publication::Catalog,
-        now: i64,
+        connection: &PollingConnection,
     ) -> SubscriptionSamples {
         let group = Group::from_index(subscription.request.group).expect("Advertised group");
         let mut demands = self.demands.lock().unwrap();
@@ -189,80 +223,34 @@ impl Hub {
         demands.next_id = id
             .checked_add(1)
             .expect("Acquisition subscription ids exhausted");
-        let mut demand = Demand {
+        let demand = Demand {
             group,
             request: subscription.request.clone(),
             catalog: catalog.clone(),
             publication: subscription.publication.clone(),
         };
-        if let Some(sample) = self.initial_sample_at(group, now) {
-            self.observe(&mut demand, &sample);
-        }
         demands.entries.insert(id, demand);
+        demands.planner.insert(id, subscription, connection);
+        self.reschedule();
         SubscriptionSamples {
             hub: self.clone(),
             id,
         }
     }
-    /// Device-rate observations and publication timing are independent. Timing
-    /// requests select prediction targets but never increase acquisition frequency.
-    pub(crate) fn acquisitions(&self, now: u64, observe: bool) -> Vec<Acquisition> {
-        if !observe {
-            return Vec::new();
-        }
-        let demands = self.demands.lock().unwrap();
-        let mut batches = BTreeMap::<(Group, Option<i64>), Vec<u64>>::new();
-        for (&id, demand) in &demands.entries {
-            let target = demand
-                .publication
-                .lock()
-                .unwrap()
-                .requested_target(now)
-                .and_then(|t| i64::try_from(t).ok());
-            batches.entry((demand.group, target)).or_default().push(id);
-        }
-        // Observe action edges continuously, even without subscriptions. All input
-        // leases share the current action state regardless of prediction offset.
-        let inputs: Vec<_> = batches
-            .keys()
-            .copied()
-            .filter(|(group, _)| *group == Group::Inputs)
-            .collect();
-        let mut recipients = Vec::new();
-        for key in inputs {
-            recipients.extend(batches.remove(&key).unwrap());
-        }
-        batches.insert((Group::Inputs, None), recipients);
-        batches
-            .into_iter()
-            .map(|((group, target_at), recipients)| Acquisition {
-                group,
-                target_at,
-                recipients,
-            })
-            .collect()
+    pub(crate) fn reschedule(&self) {
+        self.schedule_revision.fetch_add(1, Ordering::Release);
+        self.deadline.notify().expect("Wake acquisition loop");
     }
-    fn observe(&self, demand: &mut Demand, sample: &Sample) {
-        if demand.group != Group::Rest
-            && sample.reference_version != *self.reference_version.lock().unwrap()
-        {
-            return;
-        }
-        demand.catalog.refresh_skeleton(self, sample);
-        let acquisition = demand.catalog.encode_acquisition(&demand.request, sample);
-        let mut publication = demand.publication.lock().unwrap();
-        match acquisition {
-            Ok(acquisition) => publication.observe(acquisition),
-            Err(error) => publication.error = Some(error),
-        }
-    }
-    pub(crate) fn complete(&self, acquisition: Acquisition, sample: Arc<Sample>) {
+    pub(crate) fn complete(&self, query: PollQuery, sample: crate::protocol::Result<Arc<Sample>>) {
         let mut demands = self.demands.lock().unwrap();
-        for id in acquisition.recipients {
-            if let Some(demand) = demands.entries.get_mut(&id) {
-                self.observe(demand, &sample);
-            }
-        }
+        let Some(demand) = demands.entries.get_mut(&query.key) else {
+            return;
+        };
+        let encoded = sample.and_then(|sample| {
+            demand.catalog.refresh_skeleton(self, &sample);
+            demand.catalog.encode_acquisition(&demand.request, &sample)
+        });
+        demands.planner.complete(query, encoded, self.now() as u64);
         drop(demands);
         self.notify();
     }
@@ -270,11 +258,9 @@ impl Hub {
         self.next_skeleton.fetch_add(1, Ordering::SeqCst)
     }
     pub fn now(&self) -> i64 {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let elapsed = (crate::deadline::now() - self.clock_origin) as u128;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let elapsed = self.started.elapsed().as_nanos();
-        elapsed.try_into().expect("Clock exhausted")
+        (crate::deadline::now() - self.clock_origin)
+            .try_into()
+            .expect("Clock exhausted")
     }
     pub fn set_available(&self, value: bool) {
         self.available.store(value, Ordering::SeqCst);
@@ -301,6 +287,7 @@ impl Hub {
     pub(crate) fn notify(&self) {
         self.updates.send_replace(());
     }
+    #[cfg(any(target_os = "android", test))]
     pub(crate) fn observe_inputs(&self, inputs: &[Input]) -> Vec<Input> {
         let mut previous = self.observed_inputs.lock().unwrap();
         let mut inputs = inputs.to_vec();
@@ -317,24 +304,13 @@ impl Hub {
             .get(&group)
             .map(|sample| (**sample).clone())
     }
-    /// Dynamic observations can initialize a new lease only within two nominal
-    /// acquisition periods. This is an admission/startup cache policy, not expiry
-    /// of an active subscription or its requested prediction target. Retained rest
-    /// definitions remain usable regardless of age, with their original timestamp.
-    pub fn initial_sample(&self, group: Group) -> Option<Sample> {
-        self.initial_sample_at(group, self.now())
-    }
-    fn initial_sample_at(&self, group: Group, now: i64) -> Option<Sample> {
+    /// Cached structure can prove an encoding error during admission. Scheduled
+    /// publications always use the acquisition made for that subscription's slot.
+    pub fn admission_sample(&self, group: Group) -> Option<Sample> {
         let sample = self.latest(group)?;
-        if group == Group::Rest {
-            return Some(sample);
-        }
-        let freshness = (2e9 / RATE as f64).ceil() as i64;
-        (self.available.load(Ordering::SeqCst)
-            && sample.reference_version == *self.reference_version.lock().unwrap()
-            && now
-                .checked_sub(sample.acquired_at)
-                .is_some_and(|age| (0..=freshness).contains(&age)))
+        (group == Group::Rest
+            || self.available.load(Ordering::SeqCst)
+                && sample.reference_version == *self.reference_version.lock().unwrap())
         .then_some(sample)
     }
     pub fn acquire(
@@ -351,31 +327,23 @@ impl Hub {
         if let Some(body) = body {
             *self.skeleton.lock().unwrap() = Some(body.skeleton.clone());
         }
-        let (acquired_at, target_at) = match group {
-            Group::Poses | Group::Inputs => (acquired_at, target_at),
-            Group::Body => (
-                acquired_at,
-                body.filter(|b| b.active).and_then(|b| b.returned_at),
-            ),
-            Group::Rest => (body.map_or(acquired_at, |b| b.skeleton.acquired_at), None),
+        let target_at = match group {
+            Group::Poses | Group::Inputs => target_at,
+            Group::Body => body.filter(|b| b.active).and_then(|b| b.returned_at),
+            Group::Rest => None,
         };
         let version = *self.reference_version.lock().unwrap();
         let number = self
             .next_sample
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
             .expect("Sample counter exhausted");
-        let inputs = if group == Group::Inputs {
-            self.observe_inputs(inputs)
-        } else {
-            inputs.to_vec()
-        };
         let sample = Arc::new(Sample {
             number,
             acquired_at,
             target_at,
             reference_version: version,
             poses: poses.to_vec(),
-            inputs,
+            inputs: inputs.to_vec(),
             body: body.cloned(),
         });
         self.latest.lock().unwrap().insert(group, sample.clone());
@@ -383,32 +351,38 @@ impl Hub {
     }
 }
 
-pub async fn synthetic(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
-    hub.body_supported.store(true, Ordering::SeqCst);
-    hub.initialized.store(true, Ordering::SeqCst);
-    hub.set_available(true);
-    hub.body_fidelity.store(true, Ordering::SeqCst);
-    hub.body_calibration.store(true, Ordering::SeqCst);
-    let mut skeleton = body::synthetic_skeleton();
-    Arc::make_mut(&mut skeleton).acquired_at = hub.now();
-    *hub.skeleton.lock().unwrap() = Some(skeleton.clone());
-    let period = std::time::Duration::from_secs_f32(1.0 / RATE);
-    let mut next_observation = Instant::now();
-    loop {
-        let wait = next_observation.saturating_duration_since(Instant::now());
-        tokio::select! {
-            _ = shutdown.wait_for(|stopped| *stopped) => break,
-            _ = tokio::time::sleep(wait) => {},
-        }
-        let observe = Instant::now() >= next_observation;
-        if observe {
-            next_observation = next_deadline(next_observation, period, Instant::now());
-        }
-        for acquisition in hub.acquisitions(hub.now() as u64, observe) {
-            let at = hub.now();
-            let target = acquisition.target_at.unwrap_or(at);
-            let phase = (target as f64 / 1e9) as f32;
-            let poses = std::array::from_fn(|i| Pose {
+fn synthetic_inputs(at: i64) -> Vec<Input> {
+    let phase = (at as f64 / 1e9) as f32;
+    // The synthetic source switches every half-second, even during gaps between queries.
+    let transitions = at as u64 / 500_000_000;
+    inputs::definitions()
+        .iter()
+        .map(|d| Input {
+            state_available: true,
+            active: true,
+            changed_at: None,
+            value: match d.kind {
+                inputs::InputType::Boolean => inputs::Value::Boolean {
+                    value: transitions.is_multiple_of(2),
+                    presses: transitions / 2,
+                    releases: transitions.div_ceil(2),
+                },
+                inputs::InputType::Scalar => inputs::Value::Scalar((phase.sin() + 1.) / 2.),
+                inputs::InputType::Vector2 => {
+                    inputs::Value::Vector2([phase.sin() * 0.5, phase.cos() * 0.5])
+                }
+            },
+        })
+        .collect()
+}
+
+fn synthetic_sample(hub: &Hub, group: Group, target: i64, skeleton: &Arc<Skeleton>) -> Arc<Sample> {
+    let phase = (target as f64 / 1e9) as f32;
+    let mut poses = std::array::from_fn(|_| Pose::default());
+    let mut inputs = Vec::new();
+    let body = match group {
+        Group::Poses => {
+            poses = std::array::from_fn(|i| Pose {
                 position: [
                     if i == 0 {
                         0.0
@@ -424,63 +398,78 @@ pub async fn synthetic(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
                 flags: 15,
                 active: (i > 0).then_some(true),
             });
-            let input_phase = (at as f64 / 1e9) as f32;
-            let inputs = inputs::definitions()
-                .iter()
-                .map(|d| Input {
-                    state_available: true,
-                    active: true,
-                    changed_at: None,
-                    value: match d.kind {
-                        inputs::InputType::Boolean => inputs::Value::Boolean {
-                            value: ((input_phase * 2.) as u32).is_multiple_of(2),
-                            presses: 0,
-                            releases: 0,
-                        },
-                        inputs::InputType::Scalar => {
-                            inputs::Value::Scalar((input_phase.sin() + 1.) / 2.)
-                        }
-                        inputs::InputType::Vector2 => inputs::Value::Vector2([
-                            input_phase.sin() * 0.5,
-                            input_phase.cos() * 0.5,
-                        ]),
-                    },
-                })
-                .collect::<Vec<_>>();
-            let body = Body {
-                skeleton: skeleton.clone(),
-                active: true,
-                confidence: Some(1.),
-                returned_at: Some(target),
-                fidelity: Some(body::Fidelity::High),
-                calibration: Some(body::CalibrationStatus::Valid),
-                joints: skeleton
-                    .joints
-                    .iter()
-                    .map(|j| {
-                        let mut pose = j.rest.clone();
-                        pose.position[2] += phase.sin() * 0.1;
-                        pose
-                    })
-                    .collect(),
-            };
-            let (at, represented) = match acquisition.group {
-                Group::Poses | Group::Body => (at, Some(target)),
-                Group::Inputs => (at, None),
-                Group::Rest => (skeleton.acquired_at, None),
-            };
-            let sample = hub.acquire(
-                acquisition.group,
-                &poses,
-                &inputs,
-                Some(&body),
-                at,
-                represented,
-            );
-            hub.complete(acquisition, sample);
+            None
         }
-    }
+        Group::Inputs => {
+            inputs = synthetic_inputs(hub.now());
+            None
+        }
+        Group::Body => Some(Body {
+            skeleton: skeleton.clone(),
+            active: true,
+            confidence: Some(1.),
+            returned_at: Some(target),
+            fidelity: Some(body::Fidelity::High),
+            calibration: Some(body::CalibrationStatus::Valid),
+            joints: skeleton
+                .joints
+                .iter()
+                .map(|j| {
+                    let mut pose = j.rest.clone();
+                    pose.position[2] += phase.sin() * 0.1;
+                    pose
+                })
+                .collect(),
+        }),
+        Group::Rest => Some(Body::inactive(skeleton.clone())),
+    };
+    hub.acquire(
+        group,
+        &poses,
+        &inputs,
+        body.as_ref(),
+        hub.now(),
+        (group == Group::Poses).then_some(target),
+    )
+}
+
+pub async fn synthetic(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
+    let mut skeleton = body::synthetic_skeleton();
+    Arc::make_mut(&mut skeleton).acquired_at = hub.now();
+    *hub.skeleton.lock().unwrap() = Some(skeleton.clone());
+    hub.body_fidelity.store(true, Ordering::SeqCst);
+    hub.body_calibration.store(true, Ordering::SeqCst);
+    hub.body_supported.store(true, Ordering::SeqCst);
+    hub.initialized.store(true, Ordering::SeqCst);
+    hub.set_available(true);
+
+    // Use the same high-resolution interruptible waits as the device. A blocking
+    // source query never holds up the async transport or its shutdown handler.
+    let source = hub.clone();
+    let stop = shutdown.clone();
+    let mut task = tokio::task::spawn_blocking(move || -> io::Result<()> {
+        let mut poller = Poller::new(&source);
+        while !*stop.borrow() && stop.has_changed().is_ok() {
+            if let Some((query, group)) = poller.next()? {
+                let sample = i64::try_from(query.target)
+                    .map(|target| synthetic_sample(&source, group, target, &skeleton))
+                    .map_err(|_| "Prediction target exceeds source clock range".to_string());
+                source.complete(query, sample);
+            }
+        }
+        Ok(())
+    });
+    let result = tokio::select! {
+        result = &mut task => result,
+        _ = async { let _ = shutdown.wait_for(|stopped| *stopped).await; } => {
+            hub.deadline.notify().expect("Wake synthetic source for shutdown");
+            task.await
+        }
+    };
     hub.set_available(false);
+    if let Err(error) = result.expect("Synthetic source thread panicked") {
+        log::error!("Synthetic source stopped: {error}");
+    }
 }
 
 #[cfg(test)]
@@ -534,10 +523,9 @@ mod tests {
                     releases: 0,
                 },
             };
-            if i == 0 || i == 11 {
-                hub.acquire(Group::Inputs, &poses, &[input], None, i, None);
-            } else {
-                hub.observe_inputs(&[input]);
+            let inputs = hub.observe_inputs(&[input]);
+            if i == 11 {
+                hub.acquire(Group::Inputs, &poses, &inputs, None, i, None);
             }
         }
         let latest = hub.latest(Group::Inputs);
@@ -550,19 +538,6 @@ mod tests {
             }
         ));
     }
-    #[test]
-    fn deadlines_keep_their_phase_and_skip_missed_slots() {
-        use std::time::Duration;
-        let start = Instant::now();
-        let period = Duration::from_millis(5);
-        for (elapsed, expected) in [(1, 5), (5, 10), (16, 20), (1001, 1005)] {
-            assert_eq!(
-                next_deadline(start, period, start + Duration::from_millis(elapsed)),
-                start + Duration::from_millis(expected)
-            );
-        }
-    }
-
     #[test]
     fn acquisition_retains_the_latest_sample_without_subscribers() {
         let hub = Hub::new("test");
@@ -612,11 +587,25 @@ mod tests {
             .unwrap();
         (hub, catalog, session)
     }
-    fn capture(hub: &Hub, at: u64, valid: bool) {
-        for work in hub.acquisitions(at, true) {
-            if work.group != Group::Poses {
-                continue;
-            }
+    // Drive a scheduled query with an explicit clock. The device and wire clock
+    // still report the actual reading, independently of the requested target.
+    fn query_at(hub: &Hub, at: u64) -> PollQuery {
+        let mut demands = hub.demands.lock().unwrap();
+        let mut plan = demands.planner.plan();
+        match demands.planner.next(&mut plan, at) {
+            PollStep::Query(work) => work,
+            _ => panic!("Expected a planned query"),
+        }
+    }
+    #[test]
+    fn each_subscription_observes_its_slots_and_old_ack_cannot_clear_an_aba_change() {
+        let (hub, catalog, session) = subscription_fixture();
+        let connection = hub.polling_domain.establish(|| {});
+        let lease = hub.subscribe(&session.active[&7], &catalog, &connection);
+        let state = session.active[&7].publication.clone();
+        let capture = |slot, valid| {
+            let work = query_at(&hub, slot);
+            assert_eq!((work.slot, work.target), (slot, slot));
             let sample = hub.acquire(
                 Group::Poses,
                 &std::array::from_fn(|_| Pose {
@@ -625,59 +614,35 @@ mod tests {
                 }),
                 &[],
                 None,
-                at as i64,
-                work.target_at,
+                hub.now(),
+                Some(work.target as i64),
             );
-            hub.complete(work, sample);
-        }
-    }
-    #[test]
-    fn leases_observe_aba_before_ack_without_sender_polling() {
-        let (hub, catalog, session) = subscription_fixture();
-        let lease = hub.subscribe(&session.active[&7], &catalog);
-        let state = session.active[&7].publication.clone();
+            hub.complete(work, Ok(sample));
+        };
         assert!(state.lock().unwrap().candidate().is_none());
-        capture(&hub, 100, false);
+        capture(5_000_000, false);
         let first = state.lock().unwrap().candidate().unwrap();
         assert_eq!(first.sequence, Some(0));
         state.lock().unwrap().submitted(first);
-        capture(&hub, 101, true);
-        capture(&hub, 102, false);
+        capture(25_000_000, true);
+        capture(45_000_000, false);
         session.acknowledge(&[13, 7, 0, 0, 0, 0, 0]);
-        let retry = state
-            .lock()
-            .unwrap()
-            .candidate()
-            .expect("A→B→A remains pending after exact old ACK");
+        let retry = state.lock().unwrap().candidate().unwrap();
         assert_eq!(retry.sequence, Some(1));
-        assert_eq!(&retry.body[4..12], &102u64.to_le_bytes());
         state.lock().unwrap().submitted(retry);
         session.acknowledge(&[13, 7, 0, 0, 0, 1, 0]);
+        capture(65_000_000, false);
         assert!(state.lock().unwrap().candidate().is_none());
-        capture(&hub, 103, false);
-        assert!(state.lock().unwrap().candidate().is_none());
-        assert!(
-            hub.acquisitions(104, false).is_empty(),
-            "Publication wakeups do not increase device acquisition rate"
-        );
         drop(lease);
-        assert!(hub.demands.lock().unwrap().entries.is_empty());
+        assert!(hub.demands.lock().unwrap().planner.plan().wake().is_none());
     }
     #[test]
-    fn timing_updates_preserve_leases_and_in_flight_observations_replacement_isolated() {
+    fn reschedule_and_replacement_discard_queries_for_old_targets() {
         use crate::protocol::*;
         let (hub, catalog, mut session) = subscription_fixture();
-        let mut lease = hub.subscribe(&session.active[&7], &catalog);
-        capture(&hub, 100, false);
-        let original = session.active[&7].publication.clone();
-        assert!(original.lock().unwrap().opportunity(100));
-        let candidate = original.lock().unwrap().candidate().unwrap();
-        original.lock().unwrap().submitted(candidate);
-        let in_flight = hub
-            .acquisitions(200, true)
-            .into_iter()
-            .find(|a| a.group == Group::Poses)
-            .unwrap();
+        let connection = hub.polling_domain.establish(|| {});
+        let lease = hub.subscribe(&session.active[&7], &catalog, &connection);
+        let work = query_at(&hub, 5_000_000);
         session
             .handle(
                 Message::UpdateSchedule {
@@ -688,266 +653,80 @@ mod tests {
                         prediction_offset: 9_000_000,
                     },
                 },
-                201,
+                6_000_000,
             )
             .unwrap();
-        assert!(Arc::ptr_eq(&original, &session.active[&7].publication));
-        assert!(!original.lock().unwrap().opportunity(201));
-        assert_eq!(
-            original.lock().unwrap().candidate().unwrap().sequence,
-            Some(1)
-        );
-        let sample = hub.acquire(
-            Group::Poses,
-            &std::array::from_fn(|_| Pose {
-                flags: 2,
-                ..Default::default()
-            }),
-            &[],
-            None,
-            202,
-            None,
-        );
-        hub.complete(in_flight, sample);
-        session.acknowledge(&[13, 7, 0, 0, 0, 0, 0]);
-        assert!(
-            original.lock().unwrap().candidate().is_some(),
-            "Update keeps in-flight acquisitions and supersession"
-        );
-        let next = hub
-            .acquisitions(203, true)
-            .into_iter()
-            .find(|a| a.group == Group::Poses)
-            .unwrap();
-        assert_eq!(next.target_at, Some(12_000_000));
-        let request = session.active[&7].request.clone();
-        assert_eq!(
-            session.handle(Message::Subscribe(request), 204).unwrap(),
-            vec![Message::Accepted { id: 7 }]
-        );
-        drop(lease);
-        lease = hub.subscribe(&session.active[&7], &catalog);
-        let replacement = session.active[&7].publication.clone();
-        let before = replacement.lock().unwrap().candidate().unwrap().body;
-        let sample = hub.acquire(
-            Group::Poses,
-            &std::array::from_fn(|_| Pose::default()),
-            &[],
-            None,
-            205,
-            None,
-        );
-        hub.complete(next, sample);
-        assert_eq!(
-            replacement.lock().unwrap().candidate().unwrap().body,
-            before,
-            "Retired lease work cannot overwrite replacement"
-        );
-        assert_eq!(
-            replacement.lock().unwrap().candidate().unwrap().sequence,
-            Some(0)
-        );
-        hub.reset_reference();
-        assert!(replacement.lock().unwrap().candidate().is_none());
-        capture(&hub, 206, false);
-        assert!(replacement.lock().unwrap().candidate().is_some());
-        drop(lease);
-    }
-    #[tokio::test]
-    async fn synthetic_acquires_with_zero_offset_and_cached_initial_timestamp() {
-        let hub = Hub::new("synthetic");
-        let (stop, shutdown) = watch::channel(false);
-        let task = tokio::spawn(synthetic(hub.clone(), shutdown));
-        let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while !hub.initialized.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
-            }
-            let catalog = crate::publication::Catalog::snapshot(&hub);
-            let mut session = crate::protocol::Session::new(catalog.capabilities.clone());
-            session
-                .handle(crate::protocol::Message::Offer(vec![1]), hub.now() as u64)
-                .unwrap();
-            session
-                .handle(
-                    crate::protocol::Message::Subscribe(crate::protocol::Request {
-                        id: 1,
-                        group: 0,
-                        channel: 1,
-                        interval: 5_000_000,
-                        phase: 0,
-                        prediction_offset: 0,
-                        sequence_number_format: None,
-                        bundles: vec![vec![crate::protocol::SampleBinding {
-                            descriptor: 0,
-                            format: 10,
-                            space: 2,
-                        }]],
-                    }),
-                    hub.now() as u64,
-                )
-                .unwrap();
-            let _lease = hub.subscribe(&session.active[&1], &catalog);
-            let mut updates = hub.updates.subscribe();
-            while session.active[&1]
-                .publication
-                .lock()
-                .unwrap()
-                .candidate()
-                .is_none()
-            {
-                updates.changed().await.unwrap();
-            }
-            let candidate = session.active[&1]
-                .publication
-                .lock()
-                .unwrap()
-                .candidate()
-                .unwrap();
-            let acquired = u64::from_le_bytes(candidate.body[4..12].try_into().unwrap());
-            let target = u64::from_le_bytes(candidate.body[12..20].try_into().unwrap());
-            assert!(acquired <= hub.now() as u64);
-            assert_ne!(target, u64::MAX);
-            let request = crate::protocol::Request {
-                id: 2,
-                ..session.active[&1].request.clone()
-            };
-            session
-                .handle(
-                    crate::protocol::Message::Subscribe(request),
-                    hub.now() as u64,
-                )
-                .unwrap();
-            let _cached = hub.subscribe(&session.active[&2], &catalog);
-            assert!(
-                session.active[&2]
-                    .publication
-                    .lock()
-                    .unwrap()
-                    .candidate()
-                    .is_some(),
-                "Existing acquisition can initialize immediately"
-            );
-        })
-        .await;
-        stop.send(true).unwrap();
-        task.await.unwrap();
-        result.unwrap();
-    }
-    #[test]
-    fn reconnect_reacquires_stale_dynamic_state_but_retains_rest_definitions() {
-        use crate::protocol::*;
-        let (hub, catalog, mut session) = subscription_fixture();
-        let lease = hub.subscribe_at(&session.active[&7], &catalog, 100);
-        capture(&hub, 100, false);
-        assert_eq!(
-            hub.initial_sample_at(Group::Poses, 100)
-                .unwrap()
-                .acquired_at,
-            100
-        );
-        drop(lease);
-        assert!(
-            hub.acquisitions(600_000_000_100, true)
-                .iter()
-                .all(|a| a.group != Group::Poses)
-        );
-        let request = session.active[&7].request.clone();
-        session
-            .handle(Message::Subscribe(request), 600_000_000_100)
-            .unwrap();
-        let _reconnected = hub.subscribe_at(&session.active[&7], &catalog, 600_000_000_100);
+        hub.reschedule();
+        let skeleton = body::synthetic_skeleton();
+        let sample = synthetic_sample(&hub, Group::Poses, work.target as i64, &skeleton);
+        hub.complete(work, Ok(sample));
         assert!(
             session.active[&7]
                 .publication
                 .lock()
                 .unwrap()
                 .candidate()
-                .is_none(),
-            "Ten-minute-old dynamic data cannot initialize a new lease"
-        );
-        capture(&hub, 600_000_000_101, true);
-        let candidate = session.active[&7]
-            .publication
-            .lock()
-            .unwrap()
-            .candidate()
-            .unwrap();
-        assert_eq!(&candidate.body[4..12], &600_000_000_101u64.to_le_bytes());
-        let now = 600_000_000_101;
-        assert!(
-            hub.initial_sample_at(Group::Poses, now + 10_000_000)
-                .is_some()
-        );
-        assert!(
-            hub.initial_sample_at(Group::Poses, now + 10_000_001)
                 .is_none()
         );
-        assert!(hub.initial_sample_at(Group::Poses, now - 1).is_none());
-        hub.set_available(false);
-        assert!(hub.initial_sample_at(Group::Poses, now).is_none());
-        hub.set_available(true);
+        let work = query_at(&hub, 33_000_000);
+        assert_eq!(work.target, 42_000_000);
+        let request = session.active[&7].request.clone();
+        session
+            .handle(Message::Subscribe(request), 32_000_000)
+            .unwrap();
+        drop(lease);
+        let _replacement = hub.subscribe(&session.active[&7], &catalog, &connection);
+        let sample = synthetic_sample(&hub, Group::Poses, work.target as i64, &skeleton);
+        hub.complete(work, Ok(sample));
         assert!(
-            hub.initial_sample_at(Group::Poses, now).is_none(),
-            "Resume must not revive pre-pause observations"
+            session.active[&7]
+                .publication
+                .lock()
+                .unwrap()
+                .candidate()
+                .is_none()
         );
-
-        hub.body_supported.store(true, Ordering::SeqCst);
-        let mut skeleton = crate::body::synthetic_skeleton();
-        Arc::make_mut(&mut skeleton).acquired_at = 100;
-        let body = crate::body::Body::inactive(skeleton);
-        hub.acquire(
-            Group::Rest,
-            &std::array::from_fn(|_| Pose::default()),
-            &[],
-            Some(&body),
-            100,
-            None,
-        );
-        hub.set_available(false);
+    }
+    #[test]
+    fn synthetic_boolean_counts_span_idle_periods() {
+        let inputs = synthetic_inputs(5_500_000_000);
+        assert!(inputs.iter().any(|input| matches!(
+            input.value,
+            inputs::Value::Boolean {
+                value: false,
+                presses: 5,
+                releases: 6,
+            }
+        )));
+    }
+    #[test]
+    fn reads_retained_skeleton_and_revision_at_the_current_acquisition() {
+        let hub = Hub::new("synthetic");
+        let mut skeleton = body::synthetic_skeleton();
+        Arc::make_mut(&mut skeleton).acquired_at = 0;
+        let sample = synthetic_sample(&hub, Group::Rest, 10_000_000, &skeleton);
+        assert!(sample.acquired_at > skeleton.acquired_at);
+        assert!(Arc::ptr_eq(
+            &sample.body.as_ref().unwrap().skeleton,
+            &skeleton
+        ));
+        assert_eq!(sample.target_at, None);
         hub.reset_reference();
-        hub.set_available(true);
-        let rest_catalog = crate::publication::Catalog::snapshot(&hub);
-        let mut rest_session = Session::new(rest_catalog.capabilities.clone());
-        rest_session
-            .handle(Message::Offer(vec![1]), now as u64)
-            .unwrap();
-        rest_session
-            .handle(
-                Message::Subscribe(Request {
-                    id: 8,
-                    group: 3,
-                    channel: 2,
-                    interval: 20_000_000,
-                    phase: 0,
-                    prediction_offset: 0,
-                    sequence_number_format: None,
-                    bundles: vec![vec![SampleBinding {
-                        descriptor: rest_catalog.capabilities.skeletons[0][0].rest_pose_sample,
-                        format: 10,
-                        space: 5,
-                    }]],
-                }),
-                now as u64,
-            )
-            .unwrap();
-        let _rest = hub.subscribe_at(&rest_session.active[&8], &rest_catalog, now);
-        let candidate = rest_session.active[&8]
-            .publication
-            .lock()
-            .unwrap()
-            .candidate()
-            .unwrap();
-        assert_eq!(
-            &candidate.body[4..12],
-            &100u64.to_le_bytes(),
-            "Rest definitions retain their acquisition time without age expiry"
-        );
+        assert!(hub.admission_sample(Group::Rest).is_some());
     }
     #[test]
     fn leases_share_immutable_catalog_tables() {
         let (hub, catalog, session) = subscription_fixture();
-        let a = hub.subscribe(&session.active[&7], &catalog);
-        let b = hub.subscribe(&session.active[&7], &catalog);
+        let a = hub.subscribe(
+            &session.active[&7],
+            &catalog,
+            &hub.polling_domain.establish(|| {}),
+        );
+        let b = hub.subscribe(
+            &session.active[&7],
+            &catalog,
+            &hub.polling_domain.establish(|| {}),
+        );
         let demands = hub.demands.lock().unwrap();
         let first = &demands.entries[&a.id].catalog;
         let second = &demands.entries[&b.id].catalog;

@@ -1,4 +1,5 @@
 //! Native monotonic deadlines and level-triggered control wakeups.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn now() -> u64 {
     let mut time = libc::timespec {
         tv_sec: 0,
@@ -11,17 +12,16 @@ pub(crate) fn now() -> u64 {
     time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use native::Deadline;
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod native {
     #[cfg(test)]
     use super::now;
     use std::{
         io,
         os::fd::{AsRawFd, FromRawFd, OwnedFd},
-        sync::Arc,
     };
 
     fn fd(raw: i32) -> io::Result<OwnedFd> {
@@ -32,7 +32,7 @@ mod native {
         }
     }
 
-    pub(crate) struct Event(OwnedFd);
+    struct Event(OwnedFd);
     impl Event {
         pub fn notify(&self) -> io::Result<()> {
             let value = 1u64;
@@ -70,7 +70,7 @@ mod native {
     pub(crate) struct Deadline {
         origin: u64,
         timer: OwnedFd,
-        event: Arc<Event>,
+        event: Event,
         poll: OwnedFd,
     }
     impl Deadline {
@@ -81,9 +81,9 @@ mod native {
                     libc::TFD_CLOEXEC | libc::TFD_NONBLOCK,
                 )
             })?;
-            let event = Arc::new(Event(fd(unsafe {
+            let event = Event(fd(unsafe {
                 libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK)
-            })?));
+            })?);
             let poll = fd(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })?;
             for (source, tag) in [(&timer, 1), (&event.0, 2)] {
                 let mut interest = libc::epoll_event {
@@ -109,21 +109,15 @@ mod native {
                 poll,
             })
         }
-        pub fn event(&self) -> Arc<Event> {
-            self.event.clone()
+        pub fn notify(&self) -> io::Result<()> {
+            self.event.notify()
         }
 
         /// Arm a server-clock deadline, then wait for it or queued control work.
-        /// Returns true if the timer fired (control may be ready simultaneously).
+        /// An interruption takes precedence when both descriptors are ready.
         pub fn wait(&self, deadline: Option<u64>) -> io::Result<bool> {
             let absolute = match deadline {
-                Some(t) => self
-                    .origin
-                    .checked_add(t)
-                    .filter(|t| *t <= i64::MAX as u64)
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "Deadline overflow")
-                    })?,
+                Some(t) => self.origin.saturating_add(t).min(i64::MAX as u64),
                 None => 0,
             };
             let timer = libc::itimerspec {
@@ -159,17 +153,21 @@ mod native {
                     return Err(error);
                 }
                 let mut timed_out = false;
+                let mut interrupted = false;
                 for event in &events[..count as usize] {
                     match event.u64 {
                         1 => {
                             drain(&self.timer)?;
                             timed_out = true;
                         }
-                        2 => drain(&self.event.0)?,
+                        2 => {
+                            drain(&self.event.0)?;
+                            interrupted = true;
+                        }
                         _ => unreachable!(),
                     }
                 }
-                return Ok(timed_out);
+                return Ok(timed_out && !interrupted);
             }
         }
     }
@@ -181,22 +179,83 @@ mod native {
         fn queued_notification_survives_arming_and_timer_rearming() {
             let origin = now();
             let wait = Deadline::new(origin).unwrap();
-            wait.event().notify().unwrap();
+            wait.notify().unwrap();
             assert!(!wait.wait(Some(10_000_000_000)).unwrap());
             let due = now() - origin + 1_000_000;
             assert!(wait.wait(Some(due)).unwrap());
             assert!(now() - origin >= due);
             // A consumed timer must not leak into a subsequent control-only wait.
-            wait.event().notify().unwrap();
+            wait.notify().unwrap();
             assert!(!wait.wait(None).unwrap());
         }
         #[test]
         fn another_thread_can_interrupt_a_distant_deadline() {
             let wait = Deadline::new(now()).unwrap();
-            let event = wait.event();
-            let thread = std::thread::spawn(move || event.notify().unwrap());
-            assert!(!wait.wait(Some(10_000_000_000)).unwrap());
-            thread.join().unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| wait.notify().unwrap());
+                assert!(!wait.wait(Some(10_000_000_000)).unwrap());
+            });
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) use portable::{Deadline, now};
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+mod portable {
+    use std::{
+        io,
+        sync::{Condvar, LazyLock, Mutex},
+        time::{Duration, Instant},
+    };
+
+    pub(crate) fn now() -> u64 {
+        static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+        ORIGIN
+            .elapsed()
+            .as_nanos()
+            .try_into()
+            .expect("Clock exhausted")
+    }
+
+    pub(crate) struct Deadline {
+        origin: u64,
+        pending: Mutex<bool>,
+        event: Condvar,
+    }
+    impl Deadline {
+        pub fn new(origin: u64) -> io::Result<Self> {
+            Ok(Self {
+                origin,
+                pending: Mutex::new(false),
+                event: Condvar::new(),
+            })
+        }
+        pub fn notify(&self) -> io::Result<()> {
+            *self.pending.lock().unwrap() = true;
+            self.event.notify_one();
+            Ok(())
+        }
+        pub fn wait(&self, deadline: Option<u64>) -> io::Result<bool> {
+            let mut pending = self.pending.lock().unwrap();
+            while !*pending {
+                if let Some(due) = deadline {
+                    let left = due.saturating_sub(now() - self.origin);
+                    if left == 0 {
+                        return Ok(true);
+                    }
+                    pending = self
+                        .event
+                        .wait_timeout(pending, Duration::from_nanos(left))
+                        .unwrap()
+                        .0;
+                } else {
+                    pending = self.event.wait(pending).unwrap();
+                }
+            }
+            *pending = false;
+            Ok(false)
         }
     }
 }

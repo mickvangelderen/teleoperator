@@ -213,6 +213,7 @@ pub enum Message {
     Unsubscribe { id: u32 },
     Ended { id: u32, reason: String },
     UpdateSchedule { id: u32, timing: Timing },
+    AtCapacity,
 }
 
 pub fn compatible(kind: u8, format: u8) -> bool {

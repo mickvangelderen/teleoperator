@@ -41,7 +41,9 @@ export type ClientEvent =
   | { Publication: { id: number; bundles: ReceivedBundle[] } }
   | { Selected: { id: number; bundles: (ReceivedBundle | null)[] } }
   | { Clock: { observation: ClockObservation; update: "Observed" | "Aligned" | "OriginChanged"; estimate: ClockEstimate | null } }
-  | { DeliveryLead: { id: number; nanoseconds: bigint | null } } | { Closed: { reason: string } };
+  | { DeliveryLead: { id: number; nanoseconds: bigint | null } } | { Closed: { reason: string } }
+  /** Terminal notice. Wait retry_after_ns before opening a fresh session with this operator. */
+  | { AtCapacity: { retry_after_ns: bigint } };
 export type ServerEvent = "Negotiated" | "Closed" | { Accepted: Request }
   | { ScheduleUpdated: Request } | { Ended: { id: number; reason: string } };
 export interface PreparedSend { token: bigint; channel: Channel; bytes: Uint8Array; }

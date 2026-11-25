@@ -1,5 +1,4 @@
 pub mod body;
-#[cfg(any(target_os = "linux", target_os = "android"))]
 mod deadline;
 #[cfg(target_os = "android")]
 mod egl;

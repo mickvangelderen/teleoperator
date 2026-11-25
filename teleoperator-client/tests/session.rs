@@ -282,10 +282,10 @@ fn schedule_update_preserves_delivery_lead_across_phase_edit_and_retry() {
             panic!("missing delivery sample")
         }
     };
-    for i in 0..8 {
+    for i in 0..7 {
         assert!(observe(&mut s, i * 20_000_000).is_none());
     }
-    assert_eq!(observe(&mut s, 160_000_000), Some(2_000_000));
+    assert_eq!(observe(&mut s, 140_000_000), Some(2_000_000));
     s.update_schedule(1, 20_000_000, 1000, 0).unwrap();
     let refused = s.prepare_send(161_000_000).unwrap().unwrap();
     s.complete_send(refused.token, false).unwrap();
@@ -393,4 +393,37 @@ fn automatic_lead_uses_recent_upper_bound_from_captured_server_receive_time() {
     assert!(s.missed_delivery_budget(1, 1_000_000, base));
     assert!(!s.missed_delivery_budget(1, 2_000_000, base));
     assert!(s.upper_offset(base + 2_004_000_001).is_none());
+}
+
+#[test]
+fn capacity_is_terminal_only_on_the_established_reliable_channel() {
+    let mut session = ready();
+    subscribe(&mut session, Unreliable);
+    packet(&mut session, Unreliable, 6000, 60, Some(7), None);
+    assert!(session.selected(1, None).is_some());
+    assert_eq!(session.next_send(), Some(Unreliable));
+    let notice = wire::encode(&Message::AtCapacity);
+    session.receive(Unreliable, &notice, 61).unwrap();
+    assert_eq!(session.phase(), Phase::Ready);
+    let mut pending = request(2);
+    pending.id = 2;
+    session.subscribe(pending).unwrap();
+    session.receive(Reliable, &notice, 62).unwrap();
+    assert_eq!(session.phase(), Phase::Closed);
+    assert!(session.pending_request(2).is_none() && session.active_request(1).is_none());
+    assert!(session.capabilities().is_none() && session.next_deadline().is_none());
+    assert!(session.next_send().is_none());
+    assert!(
+        matches!(session.pop_event(), Some(ClientEvent::AtCapacity { retry_after_ns }) if retry_after_ns > 0)
+    );
+    assert!(session.pop_event().is_none() && session.start().is_err());
+
+    for (mut s, bytes) in [(ClientSession::default(), notice), (ready(), vec![14, 0])] {
+        if s.phase() == Phase::Idle {
+            s.start().unwrap();
+            control(&mut s, Message::Selection(1));
+        }
+        assert!(s.receive(Reliable, &bytes, 63).is_err());
+        assert!(matches!(s.pop_event(), Some(ClientEvent::Closed { .. })));
+    }
 }

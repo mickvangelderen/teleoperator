@@ -43,15 +43,18 @@ impl Source for QuestSource {
     fn available(&self) -> bool {
         self.0.available.load(Ordering::SeqCst)
     }
-    fn max_rate_hz(&self) -> f64 {
-        200.0
+    fn polling_domain(&self) -> &protocol::PollingDomain {
+        &self.0.polling_domain
+    }
+    fn reschedule(&self) {
+        self.0.reschedule();
     }
     fn max_source_instant(&self) -> u64 {
         i64::MAX as u64
     }
     fn admit(&self, catalog: &mut Catalog, request: &Request) -> protocol::Result<()> {
         if let Some(sample) =
-            Group::from_index(request.group).and_then(|group| self.0.initial_sample(group))
+            Group::from_index(request.group).and_then(|group| self.0.admission_sample(group))
         {
             catalog.refresh_skeleton(&self.0, &sample);
             catalog.encode_acquisition(request, &sample)?;
@@ -62,8 +65,9 @@ impl Source for QuestSource {
         &self,
         catalog: &mut Catalog,
         sub: &Subscription,
+        connection: &protocol::PollingConnection,
     ) -> protocol::Result<Box<dyn Send>> {
-        Ok(Box::new(self.0.subscribe(sub, catalog)))
+        Ok(Box::new(self.0.subscribe(sub, catalog, connection)))
     }
 }
 struct Server {
@@ -329,7 +333,11 @@ mod tests {
                     let p =
                         protocol::decode_publication(&receive(dc).await, &caps, &request).unwrap();
                     assert_eq!(p.sequence, Some(sequence));
-                    assert!(p.predicted_for.is_some());
+                    let target = p.predicted_for.unwrap();
+                    assert_eq!(
+                        (target - request.prediction_offset) % request.interval,
+                        request.phase
+                    );
                     let poses = p.bundles[0].as_ref().unwrap();
                     assert_eq!(poses.len(), 70);
                     assert!(

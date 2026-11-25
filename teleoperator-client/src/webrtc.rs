@@ -9,7 +9,9 @@ use teleoperator_core::transport::{SctpMaxMessageSize, negotiated_limit, webrtc}
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
+use webrtc::data_channel::{
+    DataChannel, DataChannelEvent, RTCDataChannelInit, RTCDataChannelState,
+};
 pub use webrtc::peer_connection::RTCSessionDescription;
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
@@ -239,29 +241,65 @@ impl ClientPeer {
     /// Start the supplied session, send commands from the host, and deliver
     /// typed events. Closing the command receiver's last sender ends the peer.
     /// The inbound channel tasks timestamp complete messages before queueing.
+    /// After AtCapacity, the peer closes and reports the event, then waits out
+    /// the backoff before returning to the host's signaling loop.
     pub async fn run(
         mut self,
         session: &mut ClientSession,
         mut commands: mpsc::Receiver<ClientCommand>,
         events: mpsc::Sender<ClientEvent>,
     ) -> Result<(), String> {
-        let result = self.drive(session, &mut commands, &events).await;
+        let mut result = self.drive(session, &mut commands, &events).await;
+        if result.is_err()
+            && matches!(
+                session.phase(),
+                Phase::Selection | Phase::Capabilities | Phase::Ready
+            )
+            && (self.failure.borrow().is_some()
+                || !matches!(
+                    self.reliable.ready_state().await,
+                    Ok(RTCDataChannelState::Open)
+                ))
+        {
+            // A peer or unreliable-channel close can race the reliable reader.
+            // Consume through its ordered end before deciding the terminal reason.
+            let _ = timeout(Duration::from_secs(2), async {
+                while let Some((bytes, at)) = self.controls.recv().await {
+                    if session.receive(Channel::Reliable, &bytes, at).is_err()
+                        || session.phase() == Phase::Closed
+                    {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
         if session.phase() != Phase::Closed {
-            session.retire(
-                result
+            session.retire(ClientEvent::Closed {
+                reason: result
                     .as_ref()
                     .err()
                     .cloned()
                     .unwrap_or_else(|| "Connection closed".into()),
-            );
+            });
         }
         let _ = self.pc.close().await;
         // The caller always retains the closed session and can read its final
         // event if the host event queue is already full or disconnected.
-        if let Some(closed) = session.pop_event()
-            && let Err(err) = events.try_send(closed)
-        {
-            session.restore_event(err.into_inner());
+        if let Some(event) = session.pop_event() {
+            let backoff = match event {
+                ClientEvent::AtCapacity { retry_after_ns } => {
+                    Some(Duration::from_nanos(retry_after_ns))
+                }
+                _ => None,
+            };
+            if let Err(err) = events.try_send(event) {
+                session.restore_event(err.into_inner());
+            }
+            if let Some(delay) = backoff {
+                tokio::time::sleep(delay).await;
+                result = Ok(());
+            }
         }
         result
     }
@@ -278,6 +316,9 @@ impl ClientPeer {
         s.receive_limit = s.receive_limit.min(self.local_limit as usize);
         s.start()?;
         loop {
+            if s.phase() == Phase::Closed {
+                return Ok(());
+            }
             if let Some(reason) = self.failure.borrow().clone() {
                 return Err(reason);
             }
@@ -288,9 +329,6 @@ impl ClientPeer {
                     s.restore_event(err.into_inner());
                     return Err("Host event queue is full or closed".into());
                 }
-            }
-            if s.phase() == Phase::Closed {
-                return Ok(());
             }
             s.tick((self.now)())?;
             let mut retry = false;

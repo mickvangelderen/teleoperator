@@ -59,16 +59,19 @@ int main(void) {
     transfer(server, client, at);
     TpValue value = { .tag = 2, .unsigned_value = UINT64_MAX };
     TpValues values[] = {{NULL,0}, {&value,1}};
-    ok(tp_server_observe(server, 7, 1, at, (TpOptionalU64){0}, values, 2));
-    transfer(server, client, at);
+    const uint64_t interval = request.timing.interval;
+    const uint64_t first_slot = at + (interval - at % interval) % interval;
+    assert(tp_next_deadline(server).value == first_slot);
+    ok(tp_server_observe(server, 7, 1, first_slot, (TpOptionalU64){0}, values, 2));
+    transfer(server, client, first_slot);
     TpEvents *events = NULL;
     ok(tp_poll(client, &events));
     const TpEvent *publication = tp_events_get(events, tp_events_len(events)-1);
     assert(publication && publication->tag == 7 && publication->observation_count == 2);
     const TpObservation *b = &publication->observations[1];
-    assert(b->count == 1 && b->acquired_at == at && b->predicted_for.present == 0);
+    assert(b->count == 1 && b->acquired_at == first_slot && b->predicted_for.present == 0);
     assert(b->sequence.present == 1 && b->sequence.value == 0 && b->values[0].unsigned_value == UINT64_MAX);
-    transfer(client, server, at);
+    transfer(client, server, first_slot);
     ok(tp_client_probe(client));
     const uint64_t t1 = at + UINT64_C(25000000), t2 = t1 - 4990, t3 = t2 + 5, t4 = t1 + 25;
     TpSend *clock_send = NULL;
@@ -85,6 +88,13 @@ int main(void) {
     TpClockEstimate clock = {0};
     ok(tp_client_clock(client, t4, &clock));
     assert(clock.present && clock.offset_ns.high == -1 && clock.offset_ns.low == (uint64_t)-5000);
+    ok(tp_server_at_capacity(server));
+    transfer(server, client, t4);
+    TpEvents *closed = NULL;
+    ok(tp_poll(client, &closed));
+    assert(tp_events_len(closed) == 1);
+    assert(tp_events_get(closed, 0)->tag == 12 && tp_events_get(closed, 0)->delay_ns > 0);
+    tp_events_free(closed);
     tp_peer_free(server);
     tp_peer_free(client);
     /* A batch owns all nested arrays, strings and component pointers after peer release. */

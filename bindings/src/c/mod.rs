@@ -274,6 +274,12 @@ pub unsafe extern "C" fn tp_server_retire(p: *mut TpPeer, id: u32, reason: TpByt
 pub unsafe extern "C" fn tp_server_invalidate(p: *mut TpPeer, id: u32) -> i32 {
     status(|| unsafe { peer(p)?.server_mut()?.invalidate(id) })
 }
+/// Queue the final reliable AtCapacity message. When closed is reported,
+/// drain the reliable transport before closing the connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tp_server_at_capacity(p: *mut TpPeer) -> i32 {
+    status(|| unsafe { peer(p)?.server_mut()?.at_capacity() })
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tp_server_close(p: *mut TpPeer) -> i32 {
     status(|| unsafe {

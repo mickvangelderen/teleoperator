@@ -40,8 +40,9 @@ pub struct TpObservation {
     pub counter_deltas: *const TpOptionalU64,
     pub count: usize,
 }
-/// Event tags 1 through 11 identify negotiated, capabilities, accepted, rejected, ended,
-/// schedule updated, publication, selected, clock, delivery lead, and closed.
+/// Event tags 1 through 12 identify negotiated, capabilities, accepted, rejected, ended,
+/// schedule updated, publication, selected, clock, delivery lead, closed, and at capacity.
+/// At capacity ends the session. Wait delay_ns before reconnecting to the same operator.
 /// Reason is UTF-8. A null reason pointer indicates absence. Clock update is
 /// 0=observed, 1=aligned, 2=origin changed. All pointers live as long as the batch.
 #[derive(Clone, Copy, Default)]
@@ -244,6 +245,10 @@ impl OwnedEvent {
                 v.tag = 10;
                 v.id = *id;
                 v.delivery_lead_ns = (*nanoseconds).into();
+            }
+            Event::Client(C::AtCapacity { retry_after_ns }) => {
+                v.tag = 12;
+                v.delay_ns = *retry_after_ns;
             }
             Event::Client(C::Closed { reason }) => {
                 v.tag = 11;

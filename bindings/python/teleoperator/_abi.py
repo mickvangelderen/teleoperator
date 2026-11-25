@@ -256,6 +256,8 @@ def configure(lib):
     lib.tp_server_retire.restype = C.c_int32
     lib.tp_server_invalidate.argtypes = [C.POINTER(TpPeer), C.c_uint32]
     lib.tp_server_invalidate.restype = C.c_int32
+    lib.tp_server_at_capacity.argtypes = [C.POINTER(TpPeer)]
+    lib.tp_server_at_capacity.restype = C.c_int32
     lib.tp_server_close.argtypes = [C.POINTER(TpPeer)]
     lib.tp_server_close.restype = C.c_int32
     lib.tp_client_next_send_size.argtypes = [C.POINTER(TpPeer), C.POINTER(C.c_uint8), C.POINTER(C.c_size_t)]

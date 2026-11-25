@@ -2,7 +2,7 @@
 use crate::{
     body, inputs,
     protocol::{Capabilities, Descriptor, Joint, Value},
-    tracking::{Group, Hub, Pose, RATE, Sample},
+    tracking::{Group, Hub, MAX_SAMPLE_RATE_HZ, Pose, Sample},
 };
 use std::sync::{Arc, atomic::Ordering};
 
@@ -185,7 +185,10 @@ impl Catalog {
         if !contract.0 || hub.source == "none" {
             return result;
         }
-        result.capabilities_mut().groups.extend([RATE, RATE]);
+        result
+            .capabilities_mut()
+            .groups
+            .extend([MAX_SAMPLE_RATE_HZ, MAX_SAMPLE_RATE_HZ]);
         let space = if contract.1 { 4 } else { 2 };
         for (i, (id, name)) in [
             ("/user/head/input/pose", "Head"),
@@ -289,7 +292,10 @@ impl Catalog {
             );
         }
         if let Some(skeleton) = skeleton.filter(|_| contract.2) {
-            result.capabilities_mut().groups.extend([RATE, RATE]);
+            result
+                .capabilities_mut()
+                .groups
+                .extend([MAX_SAMPLE_RATE_HZ, MAX_SAMPLE_RATE_HZ]);
             let confidence = result.sources.len() as u32;
             result.add(
                 "/body/FB/confidence".into(),

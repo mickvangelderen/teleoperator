@@ -24,7 +24,11 @@ pub struct PublicationState {
     timing: Timing,
     format: Option<SequenceNumberFormat>,
     continuous_empty: bool,
-    initial: bool,
+    pub(crate) polled: bool,
+    pub(crate) retired: bool,
+    pub(crate) schedule_revision: u64,
+    pub(crate) eligible_since: u64,
+    pub(crate) ready: Option<PollDelivery>,
     next_slot: Option<u64>,
     next_sequence: u64,
     states: Vec<BundleState>,
@@ -42,7 +46,11 @@ impl PublicationState {
             timing: r.timing(),
             format: r.sequence_number_format,
             continuous_empty: r.bundles[0].is_empty(),
-            initial: true,
+            polled: false,
+            retired: false,
+            schedule_revision: 0,
+            eligible_since: now,
+            ready: None,
             next_slot: r.timing().next_at(now),
             next_sequence: 0,
             states: r
@@ -91,7 +99,7 @@ impl PublicationState {
         }
         self.compare_values(bundles);
         self.intermediate_values = Some(bundles.to_vec());
-        self.available = false;
+        self.invalidate_acquisition();
     }
     fn compare_values(&mut self, bundles: &[Vec<u8>]) {
         let previous = self
@@ -110,54 +118,54 @@ impl PublicationState {
     }
     pub fn invalidate_acquisition(&mut self) {
         self.available = false;
+        self.ready = None;
     }
     pub fn update(&mut self, timing: Timing, now: u64) {
         self.timing = timing;
         self.next_slot = timing.next_at(now);
+        self.eligible_since = now;
+        self.schedule_revision = self
+            .schedule_revision
+            .checked_add(1)
+            .expect("Schedule revision exhausted");
+        self.ready = None;
     }
     pub fn timing(&self) -> Timing {
         self.timing
     }
     pub fn next_wake(&self) -> Option<u64> {
-        if self.initial {
-            self.available.then_some(0)
-        } else {
-            self.next_slot
-        }
+        self.next_slot
+            .filter(|slot| self.timing.target_at(*slot).is_some())
     }
     pub fn requested_target(&self, now: u64) -> Option<u64> {
-        let opportunity = if self.initial {
-            now
-        } else {
-            self.timing.next_at(now)?
-        };
-        self.timing.target_at(opportunity)
+        self.timing
+            .target_at(self.timing.next_at(now.max(self.next_wake()?))?)
     }
-    /// Consume a due opportunity even if empty or backpressured; never queue catch-up work.
+    /// Advance a served or skipped slot even if the query finished early.
+    pub(crate) fn advance(&mut self, slot: u64, now: u64) {
+        self.next_slot = slot
+            .checked_add(1)
+            .and_then(|t| self.timing.next_at(t.max(now)));
+        self.eligible_since = now;
+    }
+    /// Host-driven sources can offer their latest observation on the subscription grid.
     pub fn opportunity(&mut self, now: u64) -> bool {
-        if self.initial {
-            if !self.available {
-                return false;
-            }
-            self.initial = false;
-            self.next_slot = now.checked_add(1).and_then(|t| self.timing.next_at(t));
-            return self.timing.target_at(now).is_some();
-        }
-        let Some(due) = self.next_slot.filter(|due| *due <= now) else {
+        let Some(due) = self.next_wake().filter(|due| *due <= now) else {
             return false;
         };
+        // Select the most recent elapsed opportunity for a push source.
         let slot = due + (now - due) / self.timing.interval * self.timing.interval;
-        self.next_slot = slot
-            .checked_add(self.timing.interval)
-            .filter(|t| *t < u64::MAX);
+        self.advance(slot, now);
         self.timing.target_at(slot).is_some()
+    }
+    pub(crate) fn has_values_to_send(&self) -> bool {
+        self.available
+            && self.error.is_none()
+            && (!self.continuous_empty || self.states.iter().skip(1).any(|s| s.pending))
     }
     pub fn candidate(&self) -> Option<Candidate> {
         let latest = self.latest.as_ref()?;
-        if !self.available
-            || self.error.is_some()
-            || (self.continuous_empty && !self.states.iter().skip(1).any(|s| s.pending))
-        {
+        if !self.has_values_to_send() {
             return None;
         }
         let mut revisions = Vec::new();

@@ -155,8 +155,9 @@ typedef struct TpClockEstimate {
 } TpClockEstimate;
 
 /**
- * Event tags 1 through 11 identify negotiated, capabilities, accepted, rejected, ended,
- * schedule updated, publication, selected, clock, delivery lead, and closed.
+ * Event tags 1 through 12 identify negotiated, capabilities, accepted, rejected, ended,
+ * schedule updated, publication, selected, clock, delivery lead, closed, and at capacity.
+ * At capacity ends the session. Wait delay_ns before reconnecting to the same operator.
  * Reason is UTF-8. A null reason pointer indicates absence. Clock update is
  * 0=observed, 1=aligned, 2=origin changed. All pointers live as long as the batch.
  */
@@ -264,6 +265,12 @@ int32_t tp_server_observe(struct TpPeer *p,
 int32_t tp_server_retire(struct TpPeer *p, uint32_t id, struct TpBytes reason);
 
 int32_t tp_server_invalidate(struct TpPeer *p, uint32_t id);
+
+/**
+ * Queue the final reliable AtCapacity message. When closed is reported,
+ * drain the reliable transport before closing the connection.
+ */
+int32_t tp_server_at_capacity(struct TpPeer *p);
 
 int32_t tp_server_close(struct TpPeer *p);
 

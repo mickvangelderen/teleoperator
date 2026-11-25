@@ -110,7 +110,11 @@ class _Peer:
 
 
 class Client(_Peer):
-    """One connection. precision_ns is the host clock's resolution or read cost."""
+    """One connection. precision_ns is the host clock's resolution or read cost.
+
+    An at_capacity event ends this session. Wait its retry_after_ns before
+    opening a new connection to the same operator and starting a fresh Client.
+    """
     def __init__(self, precision_ns: int = 1, startup_count: int = 4):
         self._create("tp_client_new", conv.integer(precision_ns, conv.U64_MAX, 1),
                      conv.integer(startup_count, 8, 1))
@@ -219,6 +223,10 @@ class Server(_Peer):
 
     def invalidate(self, id: int):
         self._call("tp_server_invalidate", conv.integer(id, conv.U32_MAX))
+
+    def at_capacity(self):
+        """Queue the final reliable notice. On closed, drain the transport before closing it."""
+        self._call("tp_server_at_capacity")
 
     def disconnect(self):
         self._call("tp_server_close")

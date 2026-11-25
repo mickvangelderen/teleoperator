@@ -23,6 +23,28 @@ function uint(n: number) { const b = Buffer.alloc(4); b.writeUInt32LE(n); return
 function string(s: string) { const b = Buffer.from(s); return Buffer.concat([uint(b.length),b]); }
 
 
+test("capacity outcomes match the shared protocol vectors", () => {
+  for (const entry of spec.message_outcomes.filter((e: { name: string; receiver: string }) =>
+    e.name.startsWith("at_capacity") && e.receiver === "client")) {
+    const s = entry.phase === "before_capabilities" ? new Session() : accepted();
+    try {
+      if (entry.phase === "before_capabilities") s.receive({ tag: 2, version: 1 });
+      const bytes = wire(entry.hex);
+      if (entry.outcome === "close_connection") assert.throws(() => s.control(bytes), entry.name);
+      else if (entry.outcome === "discard_message") {
+        s.unreliable(bytes, 1);
+        assert.equal(s.discarded, 1);
+        assert.equal(s.active.size, 1);
+      } else {
+        s.control(bytes);
+        assert.equal(s.phase, "closed");
+        assert.ok(s.capacityBackoffMs! > 0);
+        assert.equal(s.active.size, 0);
+      }
+    } finally { s.retire(); }
+  }
+});
+
 test("clock probes preserve captured timestamps, discard unmatched responses and expire", () => {
   const s = session(), base = 9007199254740993n;
   const probe = (now: number) => {
@@ -123,7 +145,7 @@ test("shared corpus encodes controls and decodes every publication layout", () =
     else if (entry.tag === 4) assert.deepEqual(subscribe(specRequest(spec.requests[entry.request].value)), wire(entry.hex));
     else if (entry.tag === 7) assert.deepEqual(unsubscribe(entry.value.subscription_id), wire(entry.hex));
     else if (entry.tag === 12) assert.deepEqual(updateSchedule(entry.value.subscription_id,specTiming(entry.value)),wire(entry.hex));
-    else if ([2,3,5,6,8,9].includes(entry.tag)) {
+    else if ([2,3,5,6,8,9,14].includes(entry.tag)) {
       const message = decodeServer(wire(entry.hex));
       assert.equal(message.tag, entry.tag);
       if (message.tag === 3) {

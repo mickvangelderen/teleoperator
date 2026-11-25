@@ -1,9 +1,9 @@
-use crate::tracking::{Acquisition, ClockMapping, Group, Hub, Pose, RATE};
+use crate::tracking::{ClockMapping, Group, Hub, Poller, Pose};
 use android_activity::AndroidApp;
 use openxr as xr;
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
     },
@@ -15,6 +15,7 @@ enum Command {
     Start,
     Pause,
     ReferenceChange(xr::Time),
+    DiscoverBody,
 }
 
 pub fn run(
@@ -137,8 +138,29 @@ pub fn run(
         .store(extensions.meta_body_tracking_calibration, Ordering::SeqCst);
     hub.body_supported
         .store(extensions.fb_body_tracking, Ordering::SeqCst);
-    let deadline = crate::deadline::Deadline::new(hub.clock_origin)?;
-    let wake = deadline.event();
+    // xrSyncActions updates both pose and input actions. Keep reads from each sync
+    // together across the display and acquisition threads.
+    let action_sync = Mutex::new(());
+    let read_inputs = |running: bool| {
+        let _sync = action_sync.lock().unwrap();
+        let query_at = hub.now();
+        let synced = running
+            && session
+                .sync_actions(&[xr::ActiveActionSet::new(&actions)])
+                .is_ok();
+        let inputs: Vec<_> = input_actions
+            .iter()
+            .zip(input_definitions)
+            .map(|(action, definition)| {
+                if synced {
+                    action.sample(&session)
+                } else {
+                    crate::inputs::Input::inactive(definition.kind)
+                }
+            })
+            .collect();
+        (hub.observe_inputs(&inputs), synced.then_some(query_at))
+    };
     hub.initialized.store(true, Ordering::SeqCst);
     hub.set_available(true);
     let result = std::thread::scope(|scope| {
@@ -147,7 +169,7 @@ pub fn run(
         let command = |value: Command| -> Result<(), Box<dyn std::error::Error>> {
             let (ack, received) = mpsc::channel();
             acquire.send((value, ack))?;
-            wake.notify()?;
+            hub.deadline.notify()?;
             received.recv()?;
             Ok(())
         };
@@ -155,15 +177,14 @@ pub fn run(
             .name("xr-acquisition".into())
             .spawn_scoped(scope, || -> std::io::Result<()> {
                 let commands = commands;
-                let period = (1e9 / RATE as f64) as u64;
-                let mut next = hub.now() as u64;
+                let mut poller = Poller::new(hub);
                 let mut tracker = None;
                 let mut retry_body = Instant::now();
-                let mut refresh_tracking = Instant::now();
                 let mut running = false;
                 let mut has_run = false;
                 let mut reference_changes = Vec::<xr::Time>::new();
                 loop {
+                    let mut discover_body = false;
                     loop {
                         let (value, ack) = match commands.try_recv() {
                             Ok(command) => command,
@@ -174,30 +195,36 @@ pub fn run(
                             Command::Start => {
                                 if has_run {
                                     hub.reset_reference();
-                                    hub.resumed_at.store(hub.now(), Ordering::SeqCst);
                                 }
                                 has_run = true;
                                 running = true;
-                                next = hub.now() as u64;
                             }
                             Command::ReferenceChange(time) => {
                                 reference_changes.push(time);
                             }
-                            Command::Pause => running = false,
+                            Command::Pause => {
+                                running = false;
+                                read_inputs(false);
+                            }
+                            Command::DiscoverBody => discover_body = true,
                         }
                         let _ = ack.send(());
                     }
-                    let observe = hub.now() as u64 >= next;
-                    let mut acquisitions = hub.acquisitions(hub.now() as u64, observe);
-                    // Discover topology and permission changes even without body subscriptions.
-                    if Instant::now() >= refresh_tracking {
-                        if !acquisitions.iter().any(|a| a.group == Group::Body) {
-                            acquisitions.push(Acquisition::background(Group::Body));
-                        }
-                        refresh_tracking = Instant::now() + Duration::from_secs(1);
-                    }
-                    for acquisition in acquisitions {
-                        let mut acquired_at = hub.now();
+                    let (query, group, target_at) = if discover_body && running {
+                        (None, Group::Body, None)
+                    } else if let Some((query, group)) = poller.next()? {
+                        let Ok(target) = i64::try_from(query.target) else {
+                            hub.complete(
+                                query,
+                                Err("Prediction target exceeds source clock range".into()),
+                            );
+                            continue;
+                        };
+                        (Some(query), group, Some(target))
+                    } else {
+                        continue;
+                    };
+                    let sample = (|| {
                         let mut represented_at = None;
                         let mut body = None;
                         let mut inputs = Vec::new();
@@ -205,33 +232,18 @@ pub fn run(
                             active: (i > 0).then_some(false),
                             ..Default::default()
                         });
-                        if acquisition.group == Group::Rest {
-                            let Some(skeleton) = hub.skeleton.lock().unwrap().clone() else {
-                                continue;
-                            };
-                            acquired_at = skeleton.acquired_at;
+                        if group == Group::Rest {
+                            let skeleton = hub
+                                .skeleton
+                                .lock()
+                                .unwrap()
+                                .clone()
+                                .ok_or("Rest skeleton unavailable")?;
                             body = Some(crate::body::Body::inactive(skeleton));
-                        } else if acquisition.group == Group::Inputs {
-                            // All action state reads refer to this sync, including unchanged inputs.
-                            let query_at = hub.now();
-                            let synced = running
-                                && session
-                                    .sync_actions(&[xr::ActiveActionSet::new(&actions)])
-                                    .is_ok();
-                            represented_at = synced.then_some(query_at);
-                            inputs = input_actions
-                                .iter()
-                                .zip(input_definitions)
-                                .map(|(action, definition)| {
-                                    if synced {
-                                        action.sample(&session)
-                                    } else {
-                                        crate::inputs::Input::inactive(definition.kind)
-                                    }
-                                })
-                                .collect();
+                        } else if group == Group::Inputs {
+                            (inputs, represented_at) = read_inputs(running);
                         } else {
-                            if acquisition.group == Group::Body {
+                            if group == Group::Body {
                                 body = hub
                                     .skeleton
                                     .lock()
@@ -263,15 +275,15 @@ pub fn run(
                             }
                             let before_time = hub.now();
                             if running && let Ok(time) = instance.now() {
-                                acquired_at = hub.now();
+                                let clock_read_at = hub.now();
                                 let clock = ClockMapping {
-                                    server_at: before_time + (acquired_at - before_time) / 2,
+                                    server_at: before_time + (clock_read_at - before_time) / 2,
                                     runtime_at: time.as_nanos(),
                                 };
-                                let requested = acquisition.target_at.unwrap_or(acquired_at);
-                                let Some(runtime_target) = clock.to_runtime(requested) else {
-                                    continue;
-                                };
+                                let requested = target_at.unwrap_or(clock_read_at);
+                                let runtime_target = clock
+                                    .to_runtime(requested)
+                                    .ok_or("Prediction target exceeds runtime clock range")?;
                                 let target_time = xr::Time::from_nanos(runtime_target);
                                 reference_changes.retain(|change| {
                                     if change.as_nanos() <= time.as_nanos() {
@@ -281,7 +293,7 @@ pub fn run(
                                         true
                                     }
                                 });
-                                if acquisition.group == Group::Body {
+                                if group == Group::Body {
                                     if body_permission.load(Ordering::SeqCst)
                                         && let Some(tracker) = &mut tracker
                                         && let Ok(mut sample) =
@@ -294,6 +306,7 @@ pub fn run(
                                         body = Some(sample);
                                     }
                                 } else {
+                                    let _sync = action_sync.lock().unwrap();
                                     let synced = session
                                         .sync_actions(&[xr::ActiveActionSet::new(&actions)])
                                         .is_ok();
@@ -323,28 +336,19 @@ pub fn run(
                                 }
                             }
                         }
-                        if acquisition.group != Group::Rest {
-                            acquired_at = hub.now();
-                        }
-                        let sample = hub.acquire(
-                            acquisition.group,
+                        Ok(hub.acquire(
+                            group,
                             &poses,
                             &inputs,
                             body.as_ref(),
-                            acquired_at,
+                            hub.now(),
                             represented_at,
-                        );
-                        hub.complete(acquisition, sample);
-                    }
-                    let now = hub.now() as u64;
-                    if observe {
-                        next += (now.saturating_sub(next) / period + 1) * period;
-                    }
-                    let due = next;
-                    // Work that is already due needs no sleep. Its lateness belongs
-                    // to acquisition-thread work, not to kernel wakeup latency.
-                    if due > hub.now() as u64 {
-                        deadline.wait(Some(due))?;
+                        ))
+                    })();
+                    if let Some(query) = query {
+                        hub.complete(query, sample);
+                    } else if sample.is_ok() {
+                        hub.notify();
                     }
                 }
             })?;
@@ -368,6 +372,10 @@ pub fn run(
                 if extensions.fb_body_tracking && Instant::now() >= permission_poll {
                     permission_poll = Instant::now() + Duration::from_secs(1);
                     crate::xr_body::poll_permission(app, body_permission.clone(), false);
+                    if running {
+                        // Body topology belongs to the capability catalog even with no subscribers.
+                        command(Command::DiscoverBody)?;
+                    }
                 }
                 while let Some(event) = instance.poll_event(&mut events)? {
                     match event {
@@ -404,6 +412,8 @@ pub fn run(
                 }
                 let frame = waiter.wait()?;
                 frames.begin()?;
+                // Preserve observed input edges between subscription queries and while idle.
+                read_inputs(true);
                 // openxr 0.22 does not export its passthrough composition builder.
                 let composition = xr::sys::CompositionLayerPassthroughFB {
                     ty: xr::sys::CompositionLayerPassthroughFB::TYPE,
@@ -433,7 +443,7 @@ pub fn run(
             }
         })();
         drop(acquire);
-        wake.notify()?;
+        hub.deadline.notify()?;
         let joined = sampler
             .join()
             .map_err(|_| -> Box<dyn std::error::Error> {

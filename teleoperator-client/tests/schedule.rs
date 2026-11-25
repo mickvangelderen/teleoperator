@@ -45,14 +45,45 @@ fn low_delay_filter_rejects_queued_arrivals_and_reports_unattributable_slots() {
         );
         lead.estimate()
     };
-    for i in 0..8 {
+    for i in 0..7 {
         assert_eq!(observe(i, 2_000_000, false), None);
     }
-    assert_eq!(observe(8, 2_000_000, false), Some(2_000_000));
+    assert_eq!(observe(7, 2_000_000, false), Some(2_000_000));
     assert_eq!(observe(9, 8_000_000, false), Some(2_000_000));
     for i in 10..17 {
         assert_eq!(observe(i, 2_000_000, true), Some(2_000_000));
     }
     assert_eq!(observe(17, 2_000_000, true), None);
     assert_eq!(observe(18, 2_000_000, false), Some(2_000_000));
+}
+
+#[test]
+fn arrivals_before_the_scheduled_slot_do_not_look_one_interval_late() {
+    let timing = Timing {
+        interval: 100,
+        phase: 5,
+        prediction_offset: 0,
+    };
+    let mut lead = DeliveryLead::default();
+    for i in 1..=8 {
+        let slot = i * timing.interval + timing.phase;
+        let at = slot - 2;
+        lead.observe(
+            timing,
+            DeliveryObservation {
+                acquired_at: slot - 4,
+                received_at: at,
+                clock: ClockEstimate {
+                    offset_ns: 0,
+                    delay_ns: 2,
+                    observed_at: at,
+                    rate: 0.,
+                },
+                upper_offset_ns: 0,
+                position: None,
+            },
+            1,
+        );
+    }
+    assert_eq!(lead.estimate(), None);
 }

@@ -49,7 +49,6 @@ pub struct DeliveryLead {
     history: VecDeque<(u64, u64)>,
     accepted: Option<(u64, u64)>,
     examined_at: Option<u64>,
-    initialized: bool,
     changed: Option<(u64, Option<i128>)>,
     anchor: Option<(i128, Option<i128>)>,
     unattributed: usize,
@@ -83,10 +82,6 @@ impl DeliveryLead {
     /// when independent acquisition, sequence and arrival bounds admit one
     /// slot. After eight unattributable arrivals, fall back to clock probes.
     pub fn observe(&mut self, timing: Timing, sample: DeliveryObservation, precision_ns: u64) {
-        if !self.initialized {
-            self.initialized = true;
-            return;
-        } // Immediate first publication.
         if timing.validate().is_err()
             || sample.received_at < sample.clock.observed_at
             || sample.received_at - sample.clock.observed_at > 2_000_000_000
@@ -114,7 +109,9 @@ impl DeliveryLead {
         }
         let interval = i128::from(timing.interval);
         let slot = |time: i128| time - (time - i128::from(timing.phase)).rem_euclid(interval);
-        let mut lower_slot = slot(acquired);
+        // Estimate only from slots in the acquisition-to-arrival window. A
+        // packet received early must not be attributed to the previous slot.
+        let mut lower_slot = acquired + (i128::from(timing.phase) - acquired).rem_euclid(interval);
         if let (Some((at, Some(previous))), Some(position)) = (self.anchor, sample.position) {
             if position <= previous {
                 return;

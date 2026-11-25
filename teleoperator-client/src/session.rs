@@ -83,6 +83,11 @@ pub enum ClientEvent {
         id: u32,
         nanoseconds: Option<u64>,
     },
+    /// Terminal notice. Wait at least this local delay before reconnecting to
+    /// the operator. Start the next connection with a fresh ClientSession.
+    AtCapacity {
+        retry_after_ns: u64,
+    },
     Closed {
         reason: String,
     },
@@ -749,7 +754,9 @@ impl ClientSession {
                 .and_then(|msg| self.control(msg, received_at))
         };
         if let Err(reason) = &result {
-            self.retire(reason.clone());
+            self.retire(ClientEvent::Closed {
+                reason: reason.clone(),
+            });
         }
         result.map(|()| ReceiveOutcome::Control)
     }
@@ -768,6 +775,12 @@ impl ClientSession {
                 self.phase = Phase::Ready;
                 self.capabilities = Some(caps.clone());
                 ClientEvent::Capabilities(caps)
+            }
+            (Phase::Ready, Message::AtCapacity) => {
+                self.retire(ClientEvent::AtCapacity {
+                    retry_after_ns: 1_000_000_000,
+                });
+                return Ok(());
             }
             (Phase::Ready, Message::Accepted { id }) => {
                 let request = self
@@ -898,7 +911,7 @@ impl ClientSession {
         Some(())
     }
 
-    pub(crate) fn retire(&mut self, reason: String) {
+    pub(crate) fn retire(&mut self, event: ClientEvent) {
         self.phase = Phase::Closed;
         self.capabilities = None;
         self.pending.clear();
@@ -913,12 +926,14 @@ impl ClientSession {
         self.clock.reset();
         self.probe_bounds.clear();
         self.events.clear();
-        self.events.push_back(ClientEvent::Closed { reason });
+        self.events.push_back(event);
     }
 
     pub fn disconnect(&mut self) {
         if self.phase != Phase::Closed {
-            self.retire("Connection closed".into());
+            self.retire(ClientEvent::Closed {
+                reason: "Connection closed".into(),
+            });
         }
     }
 }

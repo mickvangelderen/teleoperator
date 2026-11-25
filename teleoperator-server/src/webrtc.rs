@@ -1,7 +1,7 @@
 //! A bounded native WebRTC answerer. Signaling, source lifetime and the clock belong to the host.
 use crate::{
-    Capabilities, Channel, MAX_CLIENT_MESSAGE, Request, Result, ServerEvent, ServerPeer,
-    Subscription,
+    Capabilities, Channel, MAX_CLIENT_MESSAGE, PollingConnection, PollingDomain, Request, Result,
+    ServerEvent, ServerPeer, Subscription,
 };
 use bytes::{Bytes, BytesMut};
 pub use rtc_api::peer_connection::RTCSessionDescription;
@@ -15,7 +15,7 @@ use rtc_api::{
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU8, Ordering},
     },
     time::Duration,
@@ -32,7 +32,13 @@ pub trait Source: Send + Sync + 'static {
     fn now(&self) -> u64;
     fn updates(&self) -> watch::Receiver<Self::Update>;
     fn catalog(&self) -> Option<(Self::Catalog, Arc<Capabilities>)>;
-    fn subscribe(&self, catalog: &mut Self::Catalog, sub: &Subscription) -> Result<Box<dyn Send>>;
+    fn polling_domain(&self) -> &PollingDomain;
+    fn subscribe(
+        &self,
+        catalog: &mut Self::Catalog,
+        sub: &Subscription,
+        connection: &PollingConnection,
+    ) -> Result<Box<dyn Send>>;
     fn admit(&self, _catalog: &mut Self::Catalog, _request: &Request) -> Result<()> {
         Ok(())
     }
@@ -49,9 +55,6 @@ pub trait Source: Send + Sync + 'static {
         Box::new(())
     }
     fn reschedule(&self) {}
-    fn publication_deadline(&self, slot: u64) -> u64 {
-        slot
-    }
     fn max_rate_hz(&self) -> f64 {
         f64::INFINITY
     }
@@ -83,6 +86,8 @@ struct Peer<S> {
     source: Arc<S>,
     claimed: AtomicU8,
     close: Notify,
+    capacity: Arc<Notify>,
+    connection: OnceLock<PollingConnection>,
     controls: mpsc::Sender<Incoming>,
     unreliable: mpsc::Sender<Incoming>,
     channels: watch::Sender<Channels>,
@@ -99,6 +104,8 @@ impl<S: Source> Peer<S> {
                 source,
                 claimed: AtomicU8::new(0),
                 close: Notify::new(),
+                capacity: Default::default(),
+                connection: OnceLock::new(),
                 controls,
                 unreliable,
                 channels,
@@ -110,6 +117,15 @@ impl<S: Source> Peer<S> {
                 channels: channel_rx,
             },
         )
+    }
+
+    fn polling_connection(&self) -> &PollingConnection {
+        self.connection.get_or_init(|| {
+            let wake = self.capacity.clone();
+            self.source
+                .polling_domain()
+                .establish(move || wake.notify_one())
+        })
     }
 
     async fn enqueue_control(&self, incoming: Incoming) -> Result<()> {
@@ -141,9 +157,11 @@ impl<S: Source> Peer<S> {
             .send_modify(|channels| channels.connections[index] = Some(dc.clone()));
         while let Some(event) = dc.poll().await {
             match event {
-                DataChannelEvent::OnOpen => self
-                    .channels
-                    .send_modify(|channels| channels.open[index] = true),
+                DataChannelEvent::OnOpen => {
+                    self.polling_connection();
+                    self.channels
+                        .send_modify(|channels| channels.open[index] = true);
+                }
                 DataChannelEvent::OnClose => break,
                 DataChannelEvent::OnError => return Err(format!("Channel error: {label}")),
                 DataChannelEvent::OnMessage(message) => {
@@ -202,6 +220,32 @@ impl<S: Source> Peer<S> {
             }
             let mut due = None;
             if let Some((catalog, peer)) = &mut state {
+                if self.connection.get().is_some_and(PollingConnection::ending) {
+                    peer.at_capacity()?;
+                    sampling.clear();
+                    self.source.reschedule();
+                    let reliable = channels.connections[1]
+                        .as_ref()
+                        .ok_or("Missing reliable transport")?;
+                    while let Some(send) = peer.prepare(self.source.now())? {
+                        reliable
+                            .send(BytesMut::from(send.bytes.as_slice()))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        peer.submitted(send.token, true)?;
+                    }
+                    // The pinned transport counts bytes through SCTP acknowledgment.
+                    // Its send() only queues bytes and immediate PC close drops them.
+                    while reliable
+                        .outstanding_bytes()
+                        .await
+                        .map_err(|e| e.to_string())?
+                        != 0
+                    {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    return Ok(());
+                }
                 if self.source.changed(catalog) {
                     return Err("Device capabilities changed; reconnect".into());
                 }
@@ -217,7 +261,10 @@ impl<S: Source> Peer<S> {
                             let Some(sub) = peer.session().active.get(&id) else {
                                 continue;
                             };
-                            match self.source.subscribe(catalog, sub) {
+                            match self
+                                .source
+                                .subscribe(catalog, sub, self.polling_connection())
+                            {
                                 Ok(guard) => {
                                     sampling.insert(id, guard);
                                 }
@@ -238,8 +285,7 @@ impl<S: Source> Peer<S> {
                 if established.is_none() && peer.version_selected() && open == [true, true] {
                     established = Some(self.source.established());
                 }
-                let deadline = |slot| self.source.publication_deadline(slot);
-                due = peer.deadline_on(open, deadline);
+                due = peer.deadline_on(open);
                 if due.is_some_and(|slot| slot <= self.source.now()) {
                     // Query transport state before sampling T3. Never await an outstanding-byte
                     // query, the source, or a control queue between timestamping and send().
@@ -255,9 +301,7 @@ impl<S: Source> Peer<S> {
                         }
                     }
                     let now = self.source.now();
-                    if let Some(send) =
-                        peer.prepare_on(now, open, |slot| self.source.publication_deadline(slot))?
-                    {
+                    if let Some(send) = peer.prepare_on(now, open)? {
                         let i = send.channel as usize - 1;
                         let is_control =
                             send.channel == Channel::Reliable && send.bytes.first() != Some(&9);
@@ -277,19 +321,20 @@ impl<S: Source> Peer<S> {
                                 .map_err(|_| "Data channel send timed out")?
                                 .map_err(|e| e.to_string())?;
                         }
-                        peer.submitted(send.token, fits)?;
+                        peer.submitted_at(send.token, fits, self.source.now())?;
                         // Service reliable input between publications even under sustained load.
                     }
                     if peer.is_closed() {
                         return Ok(());
                     }
-                    due = peer.deadline_on(open, deadline);
+                    due = peer.deadline_on(open);
                 }
             }
             let wait =
                 Duration::from_nanos(due.unwrap_or(u64::MAX).saturating_sub(self.source.now()));
             tokio::select! {
                 biased;
+                _ = self.capacity.notified() => {}
                 _ = &mut setup, if established.is_none() => return Err("Protocol setup timed out".into()),
                 _ = async {
                     match &mut retired {
@@ -301,9 +346,10 @@ impl<S: Source> Peer<S> {
                 event = incoming.controls.recv() => {
                     let (bytes, at) = event.ok_or("Control input closed")?;
                     if let Some((catalog, peer)) = &mut state {
-                        peer.receive_at(Channel::Reliable, &bytes, at, self.source.now(), |r| {
+                        peer.receive_admitted_at(Channel::Reliable, &bytes, at, self.source.now(), |r| {
                             if !self.source.available() { return Err("Device acquisition stopped".into()); }
-                            self.source.admit(catalog, r)
+                            self.source.admit(catalog, r)?;
+                            Ok(self.source.now())
                         })?;
                     } else {
                         if first.is_some() || bytes.first() != Some(&1) { return Err("Version offer must be first".into()); }
@@ -346,6 +392,9 @@ impl<S: Source> PeerConnectionEventHandler for Handler<S> {
         }
     }
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        if state == RTCPeerConnectionState::Connected {
+            self.peer.polling_connection();
+        }
         if matches!(
             state,
             RTCPeerConnectionState::Failed
@@ -417,6 +466,9 @@ pub async fn answer<S: Source>(
             _ = stopping.wait_for(|v| *v) => {}
         }
         let _ = live_pc.close().await;
+        if let Some(connection) = live_peer.connection.get() {
+            connection.closed();
+        }
     });
     let negotiation = async {
         pc.set_remote_description(offer).await?;
@@ -443,7 +495,7 @@ pub async fn answer<S: Source>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct WaitingSource(watch::Sender<()>);
+    struct WaitingSource(watch::Sender<()>, PollingDomain);
     impl Source for WaitingSource {
         type Catalog = ();
         type Update = ();
@@ -456,7 +508,15 @@ mod tests {
         fn catalog(&self) -> Option<((), Arc<Capabilities>)> {
             None
         }
-        fn subscribe(&self, _: &mut (), _: &Subscription) -> Result<Box<dyn Send>> {
+        fn polling_domain(&self) -> &PollingDomain {
+            &self.1
+        }
+        fn subscribe(
+            &self,
+            _: &mut (),
+            _: &Subscription,
+            _: &PollingConnection,
+        ) -> Result<Box<dyn Send>> {
             unreachable!()
         }
     }
@@ -490,7 +550,10 @@ mod tests {
             future::Future,
             task::{Context, Poll, Waker},
         };
-        let (peer, mut inbox) = Peer::new(Arc::new(WaitingSource(watch::channel(()).0)), 65_535);
+        let (peer, mut inbox) = Peer::new(
+            Arc::new(WaitingSource(watch::channel(()).0, Default::default())),
+            65_535,
+        );
         for _ in 0..1024 {
             let _ = peer
                 .unreliable
@@ -528,7 +591,10 @@ mod tests {
             future::Future,
             task::{Context, Poll, Waker},
         };
-        let (peer, inbox) = Peer::new(Arc::new(WaitingSource(watch::channel(()).0)), 65_535);
+        let (peer, inbox) = Peer::new(
+            Arc::new(WaitingSource(watch::channel(()).0, Default::default())),
+            65_535,
+        );
         for _ in 0..1024 {
             let _ = peer
                 .unreliable
@@ -541,7 +607,10 @@ mod tests {
         ));
         tokio::time::advance(Duration::from_secs(12)).await;
         assert_eq!(run.await.unwrap_err(), "Protocol setup timed out");
-        let (peer, inbox) = Peer::new(Arc::new(WaitingSource(watch::channel(()).0)), 65_535);
+        let (peer, inbox) = Peer::new(
+            Arc::new(WaitingSource(watch::channel(()).0, Default::default())),
+            65_535,
+        );
         for _ in 0..32 {
             peer.enqueue_control((Bytes::new(), 0)).await.unwrap();
         }

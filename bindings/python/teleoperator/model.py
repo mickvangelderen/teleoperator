@@ -124,3 +124,4 @@ class Event:
     received_at: int | None = None
     clock_update: str | None = None
     lead_ns: int | None = None
+    retry_after_ns: int | None = None

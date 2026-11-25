@@ -39,7 +39,10 @@ assert.equal(client.poll().at(-1).Rejected.reason, "unavailable");
 client.command({Subscribe: request});
 transfer(client, server);
 transfer(server, client);
-assert.equal(server.requestedTarget(7, at), at);
+const firstSlot = at + (request.interval - at % request.interval) % request.interval;
+assert.equal(server.requestedTarget(7, at), firstSlot);
+assert.equal(server.nextDeadline(), firstSlot);
+assert.equal(server.prepare(firstSlot - 1n), null);
 client.enableDeliveryLead(7);
 assert.equal(client.deliveryLead(7),null);
 assert.equal(client.missedDeliveryBudget(7,1n,0n),false);
@@ -47,7 +50,7 @@ assert.equal(client.receiveMessage(1,Uint8Array.of(9),at),"discarded");
 assert.deepEqual(consumptionSchedule(100n,4n,-20n,10n,2n,1n),
   { interval:100n, phase:71n, prediction_offset:13n });
 for (const [index, target, unsigned] of [[0n, null, max], [1n, 0n, max-1n]]) {
-  const now = at + index * request.interval;
+  const now = firstSlot + index * request.interval;
   const acquisition = {id: 7, number: index+1n, acquired_at: now, predicted_for: target, bundles: [[], [{Unsigned: unsigned}]]};
   assert.throws(() => server.observe({...acquisition, acquired_at: max+1n}));
   assert.throws(() => server.observe({...acquisition, bundles: [[], [{Unsigned: max+1n}]]}));
@@ -92,5 +95,10 @@ for(const name of ["sequence_u64_max","sequence_u64_wrap"]){
   assert.equal(bundle.sequence,BigInt(record.value.sequence_number));
   assert.equal(bundle.position,name==="sequence_u64_max"?max:max+1n);
 }
+server.atCapacity();
+assert.deepEqual(transfer(server, client, t4), Uint8Array.of(14));
+assert.ok(client.poll()[0].AtCapacity.retry_after_ns > 0n);
+assert.equal(client.nextSendSize(), null);
+assert.deepEqual(server.poll(), ["Closed"]);
 client.free();
 server.free();
