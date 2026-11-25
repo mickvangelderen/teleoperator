@@ -68,6 +68,22 @@ test("timing waits for fresh clock and frame evidence after missing data, visibi
   assert.equal(timing.schedule(schedule(), now, 20, { ...clock, at: now }, 1001), undefined);
 });
 
+test("callback timestamps within browser clock precision retain timing history", () => {
+  const tracker = new PublicationTiming();
+  const clock = { offset: 0n, delay: ns(4), at: 1000 };
+  for (let i = 0; i < 12; i++) {
+    const stamp = 1000 + i * 10;
+    tracker.frame(stamp, stamp - (i % 2 ? 0.100000003 : 0));
+    tracker.received(0.3, stamp);
+  }
+  const next = tracker.schedule(schedule(100), 1110, 0, clock)!;
+  assert.equal(next.computeLeadNs, ns(2.5));
+  assert.equal(mod(next.phase + next.computeLeadNs, next.interval), 0n);
+
+  tracker.frame(1120, 1119.899);
+  assert.equal(tracker.schedule(schedule(100), 1120, 0, clock), undefined);
+});
+
 test("cadence changes and clock drift move the phase while noise stays within the circular deadband", () => {
   const timing = new PublicationTiming(), now = frames(timing, 1000);
   const clock = { offset: 0n, delay: ns(10), at: now };

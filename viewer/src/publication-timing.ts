@@ -42,7 +42,10 @@ export class PublicationTiming {
   }
 
   frame(frameTime: number, now: number) {
-    if (!Number.isFinite(frameTime) || !Number.isFinite(now) || now < frameTime || now - frameTime > 250) {
+    // rAF timestamps and performance.now() can round to adjacent clock ticks.
+    const callbackDelay = now - frameTime;
+    if (!Number.isFinite(frameTime) || !Number.isFinite(now)
+      || Math.round(-callbackDelay * 1e6) > Number(BROWSER_CLOCK_PRECISION_NS) || callbackDelay > 250) {
       this.reset(now); return;
     }
     if (this.lastFrame !== undefined) {
@@ -51,7 +54,7 @@ export class PublicationTiming {
       else { this.intervals.push(interval); this.intervals = this.intervals.slice(-12); }
     }
     this.lastFrame = frameTime;
-    this.callbackDelays.push(now - frameTime);
+    this.callbackDelays.push(Math.max(0, callbackDelay));
     this.callbackDelays = this.callbackDelays.slice(-12);
   }
 
