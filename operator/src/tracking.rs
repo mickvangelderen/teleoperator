@@ -6,7 +6,7 @@ use crate::protocol::{
 };
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     mpsc,
 };
 use std::{collections::BTreeMap, io};
@@ -70,13 +70,12 @@ impl Acquired {
         catalog.refresh_skeleton(hub, &self.sample);
         let encoded = catalog.encode_acquisition(&self.lease.request, &self.sample);
         drop(catalog);
-        let reference = hub.reference_version.lock().unwrap();
         if hub.available.load(Ordering::SeqCst)
-            && (self.lease.group == Group::Rest || self.sample.reference_version == *reference)
+            && (self.lease.group == Group::Rest
+                || self.sample.reference_version == hub.reference_version.load(Ordering::Acquire))
         {
             self.completion.finish(encoded);
         }
-        drop(reference);
         hub.notify();
     }
 }
@@ -225,7 +224,7 @@ pub struct Hub {
     // Selected before tracking becomes available; immutable for this server session.
     pub local_floor: AtomicBool,
     next_skeleton: AtomicU64,
-    pub reference_version: Mutex<u32>,
+    pub reference_version: AtomicU32,
     latest: Mutex<BTreeMap<Group, Arc<Sample>>>,
     next_sample: AtomicU64,
     #[cfg(any(target_os = "android", test))]
@@ -251,7 +250,7 @@ impl Hub {
             body_calibration: AtomicBool::new(false),
             local_floor: AtomicBool::new(false),
             next_skeleton: AtomicU64::new(1),
-            reference_version: Mutex::new(1),
+            reference_version: AtomicU32::new(1),
             latest: Mutex::new(BTreeMap::new()),
             next_sample: AtomicU64::new(1),
             #[cfg(any(target_os = "android", test))]
@@ -260,7 +259,9 @@ impl Hub {
             demands: Mutex::new(Demands {
                 // The Android acquisition thread sees infrequent scheduler jitter.
                 // Retain recent actual timer lateness across several seconds of polling.
-                planner: PollingLoop::with_wakeup_history(std::num::NonZeroUsize::new(256).unwrap()),
+                planner: PollingLoop::with_wakeup_history(
+                    std::num::NonZeroUsize::new(256).unwrap(),
+                ),
                 ..Default::default()
             }),
         })
@@ -344,12 +345,17 @@ impl Hub {
         self.notify();
     }
     pub fn reset_reference(&self) {
-        let mut version = self.reference_version.lock().unwrap();
-        *version = version.checked_add(1).expect("Reference version exhausted");
-        drop(version);
-        for demand in self.demands.lock().unwrap().entries.values() {
+        // A delayed encoder cannot publish an observation in the previous origin
+        // once the new version is visible. The demands lock excludes new queries
+        // until all prior completion tokens have been invalidated.
+        let demands = self.demands.lock().unwrap();
+        for demand in demands.entries.values() {
             demand.publication.lock().unwrap().invalidate_acquisition();
         }
+        self.reference_version
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
+            .expect("Reference version exhausted");
+        drop(demands);
         self.notify();
     }
     pub(crate) fn notify(&self) {
@@ -378,7 +384,7 @@ impl Hub {
         let sample = self.latest(group)?;
         (group == Group::Rest
             || self.available.load(Ordering::SeqCst)
-                && sample.reference_version == *self.reference_version.lock().unwrap())
+                && sample.reference_version == self.reference_version.load(Ordering::Acquire))
         .then_some(sample)
     }
     pub fn acquire(
@@ -400,7 +406,7 @@ impl Hub {
             Group::Body => body.filter(|b| b.active).and_then(|b| b.returned_at),
             Group::Rest => None,
         };
-        let version = *self.reference_version.lock().unwrap();
+        let version = self.reference_version.load(Ordering::Acquire);
         let number = self
             .next_sample
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
@@ -766,6 +772,27 @@ mod tests {
                 .candidate()
                 .is_none()
         );
+    }
+    #[test]
+    fn reference_change_invalidates_an_acquisition_waiting_for_encoding() {
+        let (hub, catalog, session) = subscription_fixture();
+        let connection = hub.polling_domain.establish(|| {});
+        let sub = &session.active[&7];
+        let _lease = hub.subscribe(sub, &catalog, &connection);
+        let query = query_at(&hub, 5_000_000);
+        let slot = query.slot;
+        let sample = hub.acquire(
+            Group::Poses,
+            &std::array::from_fn(|_| Pose::default()),
+            &[],
+            None,
+            slot as i64,
+            Some(query.target as i64),
+        );
+        let work = hub.acquired(query, Ok(sample), slot).unwrap();
+        hub.reset_reference();
+        work.encode(&hub);
+        assert!(sub.publication.lock().unwrap().candidate().is_none());
     }
     #[test]
     fn synthetic_boolean_counts_span_idle_periods() {

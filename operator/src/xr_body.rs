@@ -164,7 +164,7 @@ impl Tracker {
         if result.into_raw() < 0 {
             return Err(result);
         }
-        let reference_version = *hub.reference_version.lock().unwrap();
+        let reference_version = hub.reference_version.load(Ordering::Acquire);
         if self
             .skeleton
             .as_ref()
