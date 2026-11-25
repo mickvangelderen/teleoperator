@@ -1,6 +1,7 @@
 /target/
 /.gradle/
 /build/android/
+/build/reports/problems/problems-report.html
 
 # Local Android SDK settings and the existing debug signing key.
 /local.properties
