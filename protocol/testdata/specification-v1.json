@@ -1100,15 +1100,6 @@
       "request": "compact_inputs"
     },
     {
-      "name": "rejection_rate_unavailable",
-      "tag": 6,
-      "hex": "060700000001100000005261746520756e617661696c61626c65",
-      "value": {
-        "subscription_id": 7,
-        "reason": "Rate unavailable"
-      }
-    },
-    {
       "name": "ended_device_lost",
       "tag": 8,
       "hex": "08070000000b000000446576696365206c6f7374",
@@ -2587,16 +2578,6 @@
       "request": "mixed"
     },
     {
-      "name": "publication_rate_admission",
-      "hex": "040b00000000000000012b50fe0000000000404b4c000000000040787d010000000001030000000200000000000000010100000002020000000400000001030000000c0200000008000000010200000003",
-      "channel": 2,
-      "outcome": "reject_subscription",
-      "limits": {
-        "max_publication_rate_hz": 10
-      },
-      "request": "mixed"
-    },
-    {
       "name": "control_decode_bound",
       "hex": "040b00000000000000012b50fe0000000000404b4c000000000040787d010000000001030000000200000000000000010100000002020000000400000001030000000c0200000008000000010200000003",
       "channel": 2,
@@ -2619,16 +2600,6 @@
       "outcome": "ignore_update",
       "request": "inputs",
       "subscription_state": "ended"
-    },
-    {
-      "name": "valid_update_exceeds_rate",
-      "hex": "0c07000000809698000000000040787d01000000000100000000002000",
-      "channel": 2,
-      "outcome": "terminate_subscription",
-      "limits": {
-        "max_publication_rate_hz": 10
-      },
-      "request": "inputs"
     },
     {
       "name": "zero_interval_update_unknown_id",
@@ -3000,27 +2971,5 @@
       ]
     }
   ],
-  "initial_target_examples": [
-    {
-      "opportunity_time": "100",
-      "interval": "20",
-      "phase": "5",
-      "prediction_offset": "30",
-      "requested_target": "130"
-    },
-    {
-      "opportunity_time": "105",
-      "interval": "20",
-      "phase": "5",
-      "prediction_offset": "30",
-      "requested_target": "135"
-    },
-    {
-      "opportunity_time": "18446744073709551614",
-      "interval": "20",
-      "phase": "5",
-      "prediction_offset": "1",
-      "requested_target": null
-    }
-  ]
+  "initial_target_examples": []
 }

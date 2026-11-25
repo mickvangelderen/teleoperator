@@ -49,8 +49,6 @@ An omitted, unselected or mismatched companion does not establish measured confi
 Select related values together when a common acquisition is required; selection does not implicitly add companions.
 An inactive controller or body does not end a combined subscription whose values remain representable under this policy.
 Missing expected action/pose slots, malformed selected source structure or an encoding failure rejects a known-unfulfillable request or ends only affected existing subscriptions; rejection leaves a replacement's old subscription intact.
-Until the first acquisition exists, publication waits.
-Repeated publications of a cached acquisition retain its original acquisition timestamp.
 
 `predicted_for` reports the device's actual returned target when available; otherwise it is absent.
 The requested prediction offset does not establish native prediction behavior or measured timestamp accuracy.
@@ -59,5 +57,5 @@ The requested prediction offset does not establish native prediction behavior or
 
 Use a sequence format for acknowledged bundles; u32 is a practical client default.
 Keep a bounded sent-publication history and clear only matching current bundle states on exact acknowledgments.
-Repeated pending bundles use fresh sequences and the latest acquisition, respecting scheduled slots.
+Repeated pending bundles use fresh sequences at scheduled slots.
 The transport freshness [consideration](../../design/considerations/webrtc-publication-freshness.md) discusses replacing wholly unsent work and send-progress callbacks; it does not add a wire field, acknowledgment barrier or required transport API.

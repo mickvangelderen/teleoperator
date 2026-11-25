@@ -75,11 +75,10 @@ The Subscribe and UpdateSchedule rows describe messages on their required Reliab
 | Truncated or trailing bytes, invalid UTF-8, impossible counts, unknown tags, invalid enum values or required absence sentinels in reliable control | End the connection. |
 | Control received on Reliable in the wrong direction, in an invalid phase, or with a type forbidden on that channel; invalid capability advertisement | End the connection. |
 | Subscribe with zero interval, no bundles, multiple bundles without a sequence format, or an unknown descriptor needed to decode a binding | End the connection. |
-| Structurally valid Subscribe with unknown group, group mismatch, unsupported advertised format/space, or an unfulfillable source, size or rate request | Send SubscriptionRejected; preserve any existing subscription. |
+| Structurally valid Subscribe with unknown group, group mismatch, unsupported advertised format/space, or an unfulfillable source or size request | Send SubscriptionRejected; preserve any existing subscription. |
 | Malformed Publication, unknown/retired subscription id, wrong publication channel, or an ambiguous sequence | Discard the publication on either channel without applying values or acknowledging it. |
 | Malformed, unknown or unexpected unreliable control, including an acknowledgment with no matching subscription/sequence | Discard the message. |
 | Valid UpdateSchedule for an unknown or ended id | Ignore the update. |
-| Valid UpdateSchedule for an active id that exceeds admission limits | Terminate that subscription with Unsubscribed and a reason. |
 
 Reserved enum values are type errors even when the remaining bytes are readable.
 For example, Channel `0x03` and sequence-format `0x04` close a reliable connection, whereas defined SampleFormat `0x04` requested from a bit-only descriptor is a subscription rejection.

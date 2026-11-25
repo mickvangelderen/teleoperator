@@ -12,9 +12,9 @@ A change makes that bundle pending, superseding its older state.
 Compare meaningful value bits and numeric bytes, ignoring unused bitmap bits.
 Changes to timestamps or unselected samples alone do not make a bundle pending.
 
-At a publication opportunity, include bundle 0 and every pending bundle, using the latest available acquisition for all included values.
+Include bundle 0 and every pending bundle in each publication.
 If bundle 0 is empty and no other bundle is pending, send nothing.
-Repeat pending bundles at scheduled slots until acknowledged, including when the acquisition has not changed.
+Repeat pending bundles at scheduled slots until acknowledged.
 Each repeat is a new publication with its own sequence number; no earlier publication is needed to decode it.
 These rules apply on both publication channels.
 
@@ -42,7 +42,6 @@ Compare these positions per bundle, so a bundle omitted for many publications ca
 The first valid publication establishes the initial position.
 Discard an exactly half-range ambiguous publication without applying or acknowledging it.
 Without sequences, use acquisition time to avoid replacing a newer acquisition with an older arrival on the unreliable channel.
-Equal acquisition times may repeat a cached snapshot.
 Omitted bundles retain their previously received values and acquisition metadata; they do not acquire the new publication's timestamp.
 Retained bundles do not form a new common acquisition merely because a later publication arrived.
 

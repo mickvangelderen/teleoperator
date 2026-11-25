@@ -233,8 +233,6 @@ def validate_request(c, q, limits=None):
     limits = limits or {}
     if 1 + publication_size(c, q) > limits.get('max_publication_bytes', math.inf):
         raise RequestRejected('publication too large')
-    if 1_000_000_000 / int(q['interval']) > limits.get('max_publication_rate_hz', math.inf):
-        raise RequestRejected('publication rate unavailable')
 
 
 def message_outcome(data, c, q, case):
@@ -261,8 +259,6 @@ def message_outcome(data, c, q, case):
                 return 'ignore_update'
             if case.get('subscription_state') == 'ended':
                 return 'ignore_update'
-            if 1_000_000_000 / int(value['interval']) > case.get('limits', {}).get('max_publication_rate_hz', math.inf):
-                return 'terminate_subscription'
         elif tag == 13 and 'sent_sequences' in case:
             if value['sequence_number'] not in case['sent_sequences']:
                 return 'discard_message'
@@ -598,9 +594,6 @@ def main():
         target = due + offset
         assert (str(due) if due < MAX_TIME else None) == case['next_publication_time']
         assert (str(target) if target < MAX_TIME else None) == case['target_time']
-    for case in fixture['initial_target_examples']:
-        target = int(case['opportunity_time']) + int(case['prediction_offset'])
-        assert (str(target) if target < MAX_TIME else None) == case['requested_target']
     for case in fixture['sequence_examples']:
         assert sequence_order(case['format'], case['current'], case['previous']) == case['order']
     for trace in fixture['acknowledgment_traces']:
