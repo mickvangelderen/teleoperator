@@ -18,7 +18,9 @@ Every selected sample must have a complete supported representation, including a
 If an existing acquisition proves that the selected source or encoding contract cannot be fulfilled, the request is rejected before replacing an active subscription.
 
 The server sends [SubscriptionAccepted](../types/SubscriptionAccepted.md), binding the complete request to the id.
-It SHOULD immediately initiate the [publication schedule](08-scheduling.md) without waiting for client acknowledgment.
+Acceptance activates the [publication schedule](08-scheduling.md#scheduled-slots) immediately, including on a cold start with no timing observations.
+The first slot uses the requested interval and phase, just like every subsequent slot.
+The server begins acquisition when its plan calls for it, without waiting for client acknowledgment.
 
 ## Rejection
 

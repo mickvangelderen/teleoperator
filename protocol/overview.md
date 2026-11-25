@@ -24,7 +24,7 @@ The reliable channel carries control and reliable publications; the unreliable c
 
 The transport must provide the two delivery behaviors independently; putting both behind one reliable ordered stream does not provide unreliable delivery.
 Transport establishment and platform integration are binding-specific.
-The [operator binding](bindings/operator.md) defines the current WebRTC message limit and source-quality policy.
+The [operator binding](bindings/operator.md) defines the WebRTC message limit, source quality and polling policies.
 
 ## Session lifecycle
 
@@ -51,6 +51,8 @@ Only negotiation messages carry a protocol version.
 Capabilities supply the indices and layouts used by subsequent requests and publications.
 Subscriptions, timing, bundle and acknowledgment state, and pending operations belong to the connection and are discarded when it ends.
 A new connection repeats version negotiation and capability advertising.
+An operator shedding load delivers [AtCapacity](types/AtCapacity.md) before closing the selected connection.
+The client backs off before reconnecting as specified in [capacity recovery](interactions/09-capacity.md).
 
 Server send order does not establish arrival order across channels.
 An unreliable publication for a new id can overtake its acceptance and is discarded until the id is accepted.

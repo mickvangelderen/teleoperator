@@ -27,6 +27,7 @@ The same tag and payload bytes encode a publication on either channel; the accep
 | `0x0B` | [ClockResponse](../types/ClockResponse.md) | Server → client | Unreliable; response to clock request. |
 | `0x0C` | [UpdateSchedule](../types/UpdateSchedule.md) | Client → server | Reliable; update interval, phase and prediction offset. |
 | `0x0D` | [PublicationAcknowledged](../types/PublicationAcknowledged.md) | Client → server | Unreliable; exact acknowledgment using the subscription's sequence format. |
+| `0x0E` | [AtCapacity](../types/AtCapacity.md) | Server → client | Reliable, after capabilities, before a capacity disconnect. |
 
 Other tags are invalid in version 1.
 Control requests are processed in reliable receive order, with responses sent in that order.
@@ -41,4 +42,4 @@ The one-byte negotiation tags and negotiation payload layouts are fixed before s
 They use the [primitive encoding](primitives.md).
 The selected version then defines the other message types on both channels.
 
-Requirements: [PRO-0001](../../design/requirements/protocol/PRO-0001.md), [PRO-0002](../../design/requirements/protocol/PRO-0002.md), [PRO-0004](../../design/requirements/protocol/PRO-0004.md), [PRO-0019](../../design/requirements/protocol/PRO-0019.md), [PRO-0021](../../design/requirements/protocol/PRO-0021.md), [PRO-0024](../../design/requirements/protocol/PRO-0024.md).
+Requirements: [OP-0004](../../design/requirements/operator/OP-0004.md), [PRO-0001](../../design/requirements/protocol/PRO-0001.md), [PRO-0002](../../design/requirements/protocol/PRO-0002.md), [PRO-0004](../../design/requirements/protocol/PRO-0004.md), [PRO-0019](../../design/requirements/protocol/PRO-0019.md), [PRO-0021](../../design/requirements/protocol/PRO-0021.md), [PRO-0024](../../design/requirements/protocol/PRO-0024.md).

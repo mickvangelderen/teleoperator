@@ -120,7 +120,7 @@ def message(data, c=None, q=None):
     assert 0 < len(data), 'empty message'
     r = Reader(data)
     tag = r.number('B')
-    assert 1 <= tag <= 13, 'invalid message tag'
+    assert 1 <= tag <= 14, 'invalid message tag'
     return tag, payload(r, tag, c, q)
 
 
@@ -152,6 +152,8 @@ def payload(r, tag, c=None, q=None):
         value = {'subscription_id': r.number('I'), **timing(r)}
     elif tag == 13:
         value = acknowledgment(r, q)
+    elif tag == 14:
+        value = {}
     else:
         raise AssertionError('unknown tag')
     r.done()
@@ -262,6 +264,8 @@ def message_outcome(data, c, q, case):
         elif tag == 13 and 'sent_sequences' in case:
             if value['sequence_number'] not in case['sent_sequences']:
                 return 'discard_message'
+        elif tag == 14:
+            assert case['receiver'] == 'client' and case['phase'] == 'after_capabilities'
     except RequestRejected:
         return 'reject_subscription'
     except (AssertionError, IndexError, KeyError, UnicodeError, struct.error):
@@ -459,6 +463,55 @@ def check_replacement_trace(trace):
             assert queued_ack == step['queued_ack']
 
 
+def schedule_at(now, case):
+    interval, phase, offset = (int(case[k]) for k in TIMING)
+    due = now + (phase - now) % interval
+    target = due + offset
+    return str(due) if due < MAX_TIME else None, str(target) if target < MAX_TIME else None
+
+
+def check_polling_plan(case):
+    by_deadline = []
+    for subscription in case['subscriptions']:
+        delay = int(case['queue_delays'][subscription['queue']])
+        deadline = int(subscription['slot']) - delay
+        by_deadline.append((deadline, subscription))
+    by_deadline.sort(key=lambda entry: entry[0])
+    queries = []
+    next_start = None
+    for deadline, subscription in reversed(by_deadline):
+        finish = deadline if next_start is None else min(deadline, next_start)
+        next_start = finish - int(subscription['query_duration'])
+        queries.append({'connection': subscription['connection'],
+                        'subscription_id': subscription['subscription_id'],
+                        'acquire_by': str(deadline), 'planned_start': str(next_start)})
+    assert list(reversed(queries)) == case['queries'], case['name']
+    assert next_start - int(case['wakeup_allowance']) == int(case['wake_at']), case['name']
+
+
+def check_capacity_example(case):
+    # Consecutive misses are the policy of this example, not a wire constant.
+    connections = case['connections_in_establishment_order'].copy()
+    subscriptions = case['subscriptions_in_acceptance_order']
+    misses = {}
+    for step in case['observations']:
+        loop = step['loop']
+        victim = None
+        if step['observation'] == 'on_time':
+            misses[loop] = 0
+        else:
+            assert step['observation'] in ('late_query_skipped', 'publication_missed_due_to_polling')
+            misses[loop] = misses.get(loop, 0) + 1
+        if misses[loop] >= case['example_consecutive_polling_miss_threshold']:
+            contributors = {sub['connection'] for sub in subscriptions if sub['loop'] == loop}
+            victim = next(conn for conn in reversed(connections) if conn in contributors)
+            connections.remove(victim)
+            subscriptions = [sub for sub in subscriptions if sub['connection'] != victim]
+            misses.clear()
+        assert victim == step['disconnect'], step
+    assert connections == case['remaining_connections']
+
+
 def equivalent(a, b):
     if isinstance(a, dict):
         return isinstance(b, dict) and a.keys() == b.keys() and all(equivalent(a[k], b[k]) for k in a)
@@ -589,11 +642,13 @@ def main():
         assert r.time(optional=case['optional']) == case['value'], case['name']
         r.done()
     for case in fixture['schedule_examples']:
-        now, interval, phase, offset = (int(case[k]) for k in ('now', 'interval', 'phase', 'prediction_offset'))
-        due = now + (phase - now) % interval
-        target = due + offset
-        assert (str(due) if due < MAX_TIME else None) == case['next_publication_time']
-        assert (str(target) if target < MAX_TIME else None) == case['target_time']
+        assert schedule_at(int(case['now']), case) == (case['next_publication_time'], case['target_time'])
+    for case in fixture['initial_target_examples']:
+        actual = schedule_at(int(case['opportunity_time']), case)
+        assert actual == (case['first_slot'], case['requested_target']), case['name']
+    for case in fixture['polling_plans']:
+        check_polling_plan(case)
+    check_capacity_example(fixture['capacity_example'])
     for case in fixture['sequence_examples']:
         assert sequence_order(case['format'], case['current'], case['previous']) == case['order']
     for trace in fixture['acknowledgment_traces']:
@@ -635,7 +690,7 @@ def main():
     print(f"Verified {len(fixture['records'])} reliable messages, {len(fixture['datagrams'])} unreliable controls, "
           f"{len(fixture['publications'])} publications, {len(fixture['message_outcomes'])} message outcomes, "
           f"{len(fixture['formats'])} scalar formats, all sequence widths, exact acknowledgment traces, "
-          "per-bundle ordering, replacement races, capability references, clock/schedule arithmetic, NonMax times, line endings and Markdown links.")
+          "per-bundle ordering, replacement races, capability references, clock/schedule arithmetic, cold starts, polling plans, capacity disconnects, NonMax times, line endings and Markdown links.")
 
 
 if __name__ == '__main__':

@@ -17,8 +17,20 @@ Modulo has a nonnegative result, so phase values are equivalent modulo interval.
 Compute without unsigned underflow or overflow.
 An unrepresentable next slot or target is unavailable; it must not wrap or become the absence sentinel.
 
-The [pending bundle rules](04-publication.md#bundle-state) determine which bundles to include.
-Serve each slot at most once; after serving or skipping it, consider only later slots.
+At acceptance, set `t` to the server time of acceptance.
+The formula gives the first scheduled slot even when no timing history exists.
+An acceptance exactly on phase makes that instant eligible.
+An acceptance between slots uses the next phase-aligned slot.
+For example, with interval 20 ms, phase 5 ms and prediction offset 30 ms, acceptance at 100 ms schedules the first slot at 105 ms with a requested target of 135 ms. Each acquisition for a slot uses that slot's target, including when the query starts early.
+
+The [pending bundle rules](04-publication.md#bundle-state) determine whether there is anything to submit.
+Serve each slot at most once.
+After serving or skipping slot `P`, take the first slot strictly after `P` and at or after the current time.
+This passes over elapsed slots without catch-up bursts.
+The operator plans acquisition to meet the scheduled submission time and submits each resulting publication as soon as the values are acquired and encoded.
+Actual submission can therefore be early or late.
+It does not change the phase or the slot used for the requested prediction target.
+See the [operator polling policy](../bindings/operator.md#polling-and-scheduling).
 
 `prediction_offset` requests a prediction target; it does not establish the source's actual target.
 [Publication.predicted_for](../types/Publication.md) reports that actual target only when available.
@@ -44,4 +56,4 @@ phase = scheduled_publication_time mod interval
 These are estimation hints, not guaranteed latency or prediction accuracy.
 See [clock estimation](07-clock-estimation.md).
 
-Requirements: [PRO-0024](../../design/requirements/protocol/PRO-0024.md), [PRO-0026](../../design/requirements/protocol/PRO-0026.md), [PRO-0027](../../design/requirements/protocol/PRO-0027.md), [PRO-0028](../../design/requirements/protocol/PRO-0028.md), [PRO-0029](../../design/requirements/protocol/PRO-0029.md).
+Requirements: [OP-0004](../../design/requirements/operator/OP-0004.md), [PRO-0024](../../design/requirements/protocol/PRO-0024.md), [PRO-0026](../../design/requirements/protocol/PRO-0026.md), [PRO-0027](../../design/requirements/protocol/PRO-0027.md), [PRO-0028](../../design/requirements/protocol/PRO-0028.md), [PRO-0029](../../design/requirements/protocol/PRO-0029.md).

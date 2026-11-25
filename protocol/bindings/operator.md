@@ -1,6 +1,6 @@
 # Operator binding
 
-This page defines the current operator's WebRTC and source-quality policies, not requirements for every protocol server.
+This page defines the operator's WebRTC binding, source-quality policies and publication scheduling.
 
 ## WebRTC
 
@@ -52,6 +52,61 @@ Missing expected action/pose slots, malformed selected source structure or an en
 
 `predicted_for` reports the device's actual returned target when available; otherwise it is absent.
 The requested prediction offset does not establish native prediction behavior or measured timestamp accuracy.
+
+## Polling and scheduling
+
+Sources polled together share a polling loop.
+Plan across all active subscriptions to those sources on all connections, including subscriptions that chose different channels.
+Wake and replan when the active subscriptions or their schedules change.
+Additions, accepted replacements, live timing updates, removals and connection closure can all change the earliest wake time.
+An idle loop waits for a change.
+A newly accepted subscription participates immediately using its [first scheduled slot](../interactions/08-scheduling.md#scheduled-slots).
+
+Use the server's monotonic clock for the following observations.
+
+| Estimate | Scope | Observed interval |
+| -------- | ----- | ----------------- |
+| `query_duration` | Subscription | Source query start to the common acquisition time reported in [Publication.acquired_at](../types/Publication.md). |
+| `acquisition_to_publication_delay` | Outgoing queue | Acquisition time to actual submission of that publication to the transport. |
+| `wakeup_allowance` | Polling loop | Scheduled wake instant to actual wake on timer expiry. |
+
+An outgoing queue is the queue through which a publication reaches its transport.
+Subscriptions sharing it use its delay estimate.
+A change that interrupts a timer calls for a new plan.
+It does not measure timer lateness.
+Use simple estimates for each scope.
+For example, take the maximum of the last up to `N` available observations (default `N = 3`).
+When observations are unavailable, use an initial estimate so scheduling can proceed immediately.
+Query and queue delays can start at zero.
+Record timer lateness even when a query is skipped so the next wake can account for it.
+
+1. For each active subscription take its next unserved slot `P` and compute its acquisition deadline `D = P - acquisition_to_publication_delay` for its queue.
+2. Order subscriptions by increasing `D`.
+   Use any consistent order for equal deadlines.
+   In reverse order, plan the last query at `D - query_duration`.
+   Plan each preceding query at `min(D, next_planned_start) - query_duration`.
+   Times before the clock origin are already due.
+   Use arithmetic that preserves this ordering without wrapping.
+3. Set the scheduled wake to the earliest planned start minus the loop's `wakeup_allowance`.
+   Sleep until that wake when the remaining wait exceeds the minimum worthwhile sleep (default 1 ms).
+   On wake, recheck the clock.
+   Run queries in planned order when their start is due or within the sleep threshold.
+   When the next start is farther away, wait for it or a change.
+   Visit each subscription at most once per pass.
+4. Immediately before each query, skip the slot if `now + query_duration > D`.
+   When the predicted completion is on or before the deadline, query for `P + prediction_offset`, observe the acquired values and promptly submit any resulting publication.
+   When the estimate proves too short, a completed late acquisition still supplies its actual timestamps.
+   Advance past served or skipped slots as in [publication timing](../interactions/08-scheduling.md#scheduled-slots).
+
+For slots at 100 and 102 ms on two connections, a 1 ms queue delay gives deadlines of 99 and 101 ms. With 4 ms queries, the second starts at 97 ms and the first at 93 ms. A 1 ms wakeup allowance schedules the timer for 92 ms.
+
+## Polling overload
+
+Track skipped late queries and scheduled publication times missed because polling was late.
+A deliberate empty slot, an early timer interruption or a delay caused solely by the transport supplies no evidence of polling overload.
+Tolerate isolated misses.
+The observation window and the threshold for sustained overload are local operator policies.
+On sustained overload, follow the [connection-wide capacity procedure](../interactions/09-capacity.md).
 
 ## Publication implementation guidance
 

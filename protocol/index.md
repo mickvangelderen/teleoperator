@@ -6,7 +6,8 @@ Sample references associate inputs with edge counters and poses with quality dat
 
 ## Status
 
-This is an unpublished version 1 wire specification. Its [derivation](derivation.md#requirement-baseline) records the requirement baseline, subsequent requirements and [feedback overrides](derivation.md#feedback-overrides).
+This is an unpublished version 1 wire specification.
+Its [derivation](derivation.md#requirement-baseline) records the requirement baseline and [feedback overrides](derivation.md#feedback-overrides).
 The transport, interaction, type and encoding definitions are normative, including declarative constraints and imperative rules without capitalized keywords.
 `MUST` and `MUST NOT` emphasize requirements; `SHOULD` identifies a recommendation that permits a justified exception.
 Sections explicitly labeled guidance, examples, derivation and cited design considerations are informative.
@@ -26,6 +27,7 @@ Start with [transport and sessions](overview.md), then follow the interactions:
 6. [End a subscription](interactions/06-unsubscription.md).
 7. [Estimate clock offset and delay](interactions/07-clock-estimation.md).
 8. [Schedule publications and update timing](interactions/08-scheduling.md).
+9. [Recover from a capacity disconnect](interactions/09-capacity.md).
 
 ## Reference
 
@@ -41,8 +43,9 @@ Start with [transport and sessions](overview.md), then follow the interactions:
 | Time | [Instant](types/Instant.md), [Duration](types/Duration.md) |
 | Publication           | [Publication](types/Publication.md), [PublicationAcknowledged](types/PublicationAcknowledged.md)                                                                                                                                                                                                       |
 | Unsubscription        | [Unsubscribe](types/Unsubscribe.md), [Unsubscribed](types/Unsubscribed.md)                                                                                                                                                    |
+| Connection capacity | [AtCapacity](types/AtCapacity.md) |
 | Clock estimation      | [ClockRequest](types/ClockRequest.md), [ClockResponse](types/ClockResponse.md)                                                                                                                                                                        |
 
 Wire definitions cover [primitives](encoding/primitives.md), [messages on either channel](encoding/messages.md) and [sample publication bodies](encoding/publication.md).
-The [operator binding](bindings/operator.md) defines the current WebRTC and source-quality policies.
+The [operator binding](bindings/operator.md) defines WebRTC, source quality, polling and overload policies.
 [Worked examples](encoding/examples.md) and [specification vectors](testdata/specification-v1.json) provide exact bytes.

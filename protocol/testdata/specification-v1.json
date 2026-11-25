@@ -1,6 +1,6 @@
 {
   "protocol_version": 1,
-  "requirements_commit": "da17cd684a906ca77ab66aa90912ccdb8ea0d017",
+  "requirements_commit": "28ce5211af1ad60620b1d16cf58cec068b5f65dd",
   "purpose": "Static protocol v1 wire expectations shared by independent Rust, TypeScript and Python checks.",
   "integer_representation": "u64 times, durations and all publication sequence numbers use decimal strings; optional values use null; omitted bundles use null; floats compare after format rounding.",
   "capabilities": {
@@ -1149,6 +1149,12 @@
       "tag": 4,
       "request": "sequenced_continuous",
       "hex": "040e00000000000000012b50fe0000000000404b4c000000000040787d01000000000301000000010000000000000001"
+    },
+    {
+      "name": "at_capacity",
+      "tag": 14,
+      "value": {},
+      "hex": "0e"
     }
   ],
   "publications": [
@@ -2489,7 +2495,7 @@
     },
     {
       "name": "unknown_tag",
-      "hex": "0e",
+      "hex": "0f",
       "channel": 2,
       "outcome": "close_connection"
     },
@@ -2615,7 +2621,7 @@
     },
     {
       "name": "unknown_unreliable_tag",
-      "hex": "0e",
+      "hex": "0f",
       "channel": 1,
       "outcome": "discard_message"
     },
@@ -2680,6 +2686,46 @@
       "name": "missing_parent_frame",
       "hex": "0302000000000048430000b44212000000090000002f73616d706c652f300000000000000000020100000001000000000100000002000000090000002f73616d706c652f31000000000000000003040000000203040500000000090000002f73616d706c652f32000000000000000004040000000203040500000000090000002f73616d706c652f33000000000000000008040000000a0b0c0d00000000090000002f73616d706c652f340000000000000000050100000001000000000500000006000000090000002f73616d706c652f35000000000000000006040000000203040500000000090000002f73616d706c652f360000000000000000070400000002030405000000000c000000efbbbf2f706f73652fe5b7a60e0000004c65667420706f736520f09f9690000000000a020000000a0b000000000300000002050608000000090000000a0000000b0000000c000000090000002f73616d706c652f3800000000000000000c010000000100000000090000002f73616d706c652f3900000000000000000d0100000001000000000a0000002f73616d706c652f313000000000000000000e0100000001000000000a0000002f73616d706c652f313100000000000000000f0100000001000000000a0000002f73616d706c652f3132000000000000000010040000000a0b0c0d000000000a0000002f73616d706c652f313300000000000000000a020000000a0b01000000020000000506ffffffffffffffffffffffffffffffffffffffff0a0000002f73616d706c652f313400000000000000000b040000000203040500000000010000000a0000002f73616d706c652f313500000000000000000b040000000203040501000000010000000a0000002f73616d706c652f313600000000000000000a020000000a0b0000000003000000020506ffffffffffffffffffffffffffffffff0c0000000a0000002f73616d706c652f313700000000000000000a020000000a0b01000000020000000506ffffffffffffffffffffffffffffffffffffffff010000000100000000000000070000000d000000",
       "channel": 2,
+      "outcome": "close_connection"
+    },
+    {
+      "name": "at_capacity_established_client",
+      "hex": "0e",
+      "channel": 2,
+      "receiver": "client",
+      "phase": "after_capabilities",
+      "outcome": "accept_message"
+    },
+    {
+      "name": "at_capacity_trailing_byte",
+      "hex": "0e00",
+      "channel": 2,
+      "receiver": "client",
+      "phase": "after_capabilities",
+      "outcome": "close_connection"
+    },
+    {
+      "name": "at_capacity_wrong_channel",
+      "hex": "0e",
+      "channel": 1,
+      "receiver": "client",
+      "phase": "after_capabilities",
+      "outcome": "discard_message"
+    },
+    {
+      "name": "at_capacity_wrong_direction",
+      "hex": "0e",
+      "channel": 2,
+      "receiver": "server",
+      "phase": "after_capabilities",
+      "outcome": "close_connection"
+    },
+    {
+      "name": "at_capacity_before_capabilities",
+      "hex": "0e",
+      "channel": 2,
+      "receiver": "client",
+      "phase": "before_capabilities",
       "outcome": "close_connection"
     }
   ],
@@ -2971,5 +3017,195 @@
       ]
     }
   ],
-  "initial_target_examples": []
+  "initial_target_examples": [
+    {
+      "name": "cold_off_phase",
+      "opportunity_time": "1000000",
+      "interval": "16666667",
+      "phase": "5000000",
+      "prediction_offset": "25000000",
+      "first_slot": "5000000",
+      "requested_target": "30000000"
+    },
+    {
+      "name": "cold_on_phase",
+      "opportunity_time": "5000000",
+      "interval": "16666667",
+      "phase": "5000000",
+      "prediction_offset": "25000000",
+      "first_slot": "5000000",
+      "requested_target": "30000000"
+    },
+    {
+      "name": "cold_just_after_slot",
+      "opportunity_time": "5000001",
+      "interval": "16666667",
+      "phase": "5000000",
+      "prediction_offset": "25000000",
+      "first_slot": "21666667",
+      "requested_target": "46666667"
+    }
+  ],
+  "polling_plans": [
+    {
+      "name": "two_connections_in_one_polling_loop",
+      "wakeup_allowance": "1000000",
+      "queue_delays": {
+        "left": "1000000",
+        "right": "1000000"
+      },
+      "subscriptions": [
+        {
+          "connection": "left",
+          "subscription_id": 7,
+          "queue": "left",
+          "slot": "100000000",
+          "query_duration": "4000000"
+        },
+        {
+          "connection": "right",
+          "subscription_id": 7,
+          "queue": "right",
+          "slot": "102000000",
+          "query_duration": "4000000"
+        }
+      ],
+      "queries": [
+        {
+          "connection": "left",
+          "subscription_id": 7,
+          "acquire_by": "99000000",
+          "planned_start": "93000000"
+        },
+        {
+          "connection": "right",
+          "subscription_id": 7,
+          "acquire_by": "101000000",
+          "planned_start": "97000000"
+        }
+      ],
+      "wake_at": "92000000"
+    },
+    {
+      "name": "queue_delays_reverse_slot_order",
+      "wakeup_allowance": "300000",
+      "queue_delays": {
+        "fast": "1000000",
+        "slow": "5000000"
+      },
+      "subscriptions": [
+        {
+          "connection": "left",
+          "subscription_id": 7,
+          "queue": "fast",
+          "slot": "100000000",
+          "query_duration": "2000000"
+        },
+        {
+          "connection": "left",
+          "subscription_id": 8,
+          "queue": "slow",
+          "slot": "102000000",
+          "query_duration": "1000000"
+        }
+      ],
+      "queries": [
+        {
+          "connection": "left",
+          "subscription_id": 8,
+          "acquire_by": "97000000",
+          "planned_start": "96000000"
+        },
+        {
+          "connection": "left",
+          "subscription_id": 7,
+          "acquire_by": "99000000",
+          "planned_start": "97000000"
+        }
+      ],
+      "wake_at": "95700000"
+    }
+  ],
+  "capacity_example": {
+    "connections_in_establishment_order": [
+      "first",
+      "second",
+      "newest_on_loop",
+      "other_loop_only"
+    ],
+    "subscriptions_in_acceptance_order": [
+      {
+        "connection": "newest_on_loop",
+        "loop": "hands",
+        "subscription_id": 1
+      },
+      {
+        "connection": "other_loop_only",
+        "loop": "body",
+        "subscription_id": 1
+      },
+      {
+        "connection": "newest_on_loop",
+        "loop": "body",
+        "subscription_id": 2
+      },
+      {
+        "connection": "second",
+        "loop": "hands",
+        "subscription_id": 7
+      },
+      {
+        "connection": "first",
+        "loop": "hands",
+        "subscription_id": 8
+      }
+    ],
+    "example_consecutive_polling_miss_threshold": 2,
+    "observations": [
+      {
+        "loop": "hands",
+        "observation": "late_query_skipped",
+        "disconnect": null
+      },
+      {
+        "loop": "hands",
+        "observation": "on_time",
+        "disconnect": null
+      },
+      {
+        "loop": "hands",
+        "observation": "publication_missed_due_to_polling",
+        "disconnect": null
+      },
+      {
+        "loop": "body",
+        "observation": "publication_missed_due_to_polling",
+        "disconnect": null
+      },
+      {
+        "loop": "hands",
+        "observation": "late_query_skipped",
+        "disconnect": "newest_on_loop"
+      },
+      {
+        "loop": "body",
+        "observation": "publication_missed_due_to_polling",
+        "disconnect": null
+      },
+      {
+        "loop": "hands",
+        "observation": "late_query_skipped",
+        "disconnect": null
+      },
+      {
+        "loop": "hands",
+        "observation": "publication_missed_due_to_polling",
+        "disconnect": "second"
+      }
+    ],
+    "remaining_connections": [
+      "first",
+      "other_loop_only"
+    ]
+  }
 }

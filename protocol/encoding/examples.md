@@ -34,6 +34,10 @@ Accept id 7 (5 bytes):
 05 07 00 00 00
 ```
 
+For this request, acceptance at 1,000,000 ns schedules the first slot at 5,000,000 ns and requests a target of 30,000,000 ns, including on a cold start.
+Acceptance exactly at 5,000,000 ns gives the same first slot.
+Acceptance one nanosecond later moves the first slot to 21,666,667 ns.
+
 Set interval to 10,000,000 ns, phase to 25,000,000 ns and prediction offset to 9,007,199,254,740,993 ns without changing the layout (29 bytes):
 
 ```text
@@ -115,6 +119,16 @@ ClockResponse 42 with receive time 1,200 ns and send time 1,300 ns (21 bytes):
 
 If the uncorrected client clock reads 1,000 ns when sending and 1,300 ns on receipt, the estimated server-minus-client offset is 100 ns and round-trip delay is 200 ns, assuming timestamp precision at most 200 ns.
 A server acquisition at 1,150 ns maps to uncorrected client time 1,050 ns.
+
+## Capacity disconnect
+
+After sustained polling overload, the server sends this one-byte AtCapacity message on Reliable before closing the selected connection.
+
+```text
+0e
+```
+
+The client can recognize the cause directly from the tag and back off before establishing a new session.
 
 ## Payload size
 

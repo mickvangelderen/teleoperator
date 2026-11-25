@@ -15,7 +15,7 @@ No suppressed acknowledgments are replayed after the response.
 ## Accepted replacement
 
 The server atomically stops the old subscription, discards its bundle and acknowledgment state, and sends [SubscriptionAccepted](../types/SubscriptionAccepted.md) for the new request.
-It then starts the new subscription with all on-change bundles pending and its sequence at zero.
+It then starts the [new schedule](08-scheduling.md#scheduled-slots) at acceptance with all on-change bundles pending and its sequence at zero.
 Acceptance itself is the replacement boundary on the reliable channel; replacement does not send an additional Unsubscribed notification.
 All reliable publications sent before acceptance use the old layout, and all sent after it use the new layout.
 The client installs the accepted request, resets receive state, and resumes normal publication and acknowledgment processing.

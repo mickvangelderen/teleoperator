@@ -10,5 +10,6 @@ Publications for retired ids are discarded.
 Reusing an id has the [unordered-packet limitation](05-replacement.md#unreliable-id-reuse).
 
 Connection loss discards all subscriptions, pending bundle states, sequence and acknowledgment histories, timing and pending operations.
+See [capacity disconnect and recovery](09-capacity.md) for termination of a whole connection due to sustained polling overload.
 
 Requirements: [PRO-0005](../../design/requirements/protocol/PRO-0005.md), [PRO-0024](../../design/requirements/protocol/PRO-0024.md).
