@@ -1,3 +1,4 @@
+import { DEFAULT_DELIVERY_SETTINGS, MAX_FIXED_LEAD_MS, type DeliverySettings } from "./publication-timing";
 import { Connection, initialState } from "./connection";
 import { mountOperatorChooser, operatorPickerMarkup } from "./operator-chooser";
 import { operatorOrigin } from "./operator-address";
@@ -52,7 +53,7 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
     <section class="panel workspace">
       <p class="visualization-note status-message" role="status" hidden></p><div id="controller-view"></div><div id="sample-inspector"></div>
       <div class="viewport"><div id="poses"></div><div id="empty-state" class="empty-state"><span class="empty-icon">${icon("head")}</span><h3 id="workspace-title">Ready to connect</h3><p id="workspace-note">Connect to inspect the device’s tracking data.</p></div></div>
-      <div class="view-controls control-row"><div class="spatial-controls"><label>Skeleton pose <select id="skeleton-view"><option value="live">From operator</option><option value="rest">Rest pose</option></select></label><label>Reference frame <select id="reference-frame"><option value="source">Source frame</option><option value="body" title="Origin between the shoulders, with torso heading and gravity up.">Body (forward-facing)</option></select></label><label>View <select id="view-angle"><option value="iso">Perspective</option><option value="front">Front</option><option value="side">Side</option></select></label><label>Zoom <input id="view-zoom" type="range" min="0.6" max="1.5" step="0.1" value="1"></label><label title="Meta upper-body skin, calibrated with the latest available rest pose"><input id="show-body-mesh" type="checkbox" checked> Body mesh</label><label><input id="show-joints" type="checkbox" checked> Joint overlay</label><label><input id="continuous-render" type="checkbox" checked> Continuous rendering</label></div><label>Render-to-photon <input id="render-to-photon" type="number" min="0" max="1000" step="any" value="0" required aria-label="Render-to-photon latency in milliseconds"> ms</label><div class="view-status"><span id="body-quality" hidden></span><span id="graphics-status" class="status-message" role="status">Loading 3D view…</span>
+      <div class="view-controls control-row"><div class="spatial-controls"><label>Skeleton pose <select id="skeleton-view"><option value="live">From operator</option><option value="rest">Rest pose</option></select></label><label>Reference frame <select id="reference-frame"><option value="source">Source frame</option><option value="body" title="Origin between the shoulders, with torso heading and gravity up.">Body (forward-facing)</option></select></label><label>View <select id="view-angle"><option value="iso">Perspective</option><option value="front">Front</option><option value="side">Side</option></select></label><label>Zoom <input id="view-zoom" type="range" min="0.6" max="1.5" step="0.1" value="1"></label><label title="Meta upper-body skin, calibrated with the latest available rest pose"><input id="show-body-mesh" type="checkbox" checked> Body mesh</label><label><input id="show-joints" type="checkbox" checked> Joint overlay</label><label><input id="continuous-render" type="checkbox" checked> Continuous rendering</label></div><label>Render-to-photon <input id="render-to-photon" type="number" min="0" max="1000" step="any" value="0" required aria-label="Render-to-photon latency in milliseconds"> ms</label><div class="control-row" role="group" aria-label="Automatic publication timing"><label title="Automatic schedules use recent delivery times to target this maximum percentage of missed updates.">Max miss rate target <input id="max-miss-percent" type="number" min="0" max="100" step="any" value="${DEFAULT_DELIVERY_SETTINGS.maxMissPercent}" required> %</label><label title="Time from scheduled publication to frame computation. A fixed value overrides the miss-rate target for automatic schedules. Clear to resume estimation.">Fixed publication lead <input id="fixed-lead-ms" type="number" min="0" max="${MAX_FIXED_LEAD_MS}" step="any" placeholder="Auto" aria-describedby="delivery-lead-help"> ms</label><span id="delivery-lead-help">Clear the fixed lead to use the miss-rate target.</span></div><div class="view-status"><span id="body-quality" hidden></span><span id="graphics-status" class="status-message" role="status">Loading 3D view…</span>
         <ul class="tracking-legend" aria-label="Tracking quality">${Object.values(trackingQuality).map(q => `<li style="--swatch: ${q.color}">${q.label}</li>`).join("")}</ul>
       </div></div>
     </section>
@@ -88,6 +89,7 @@ const latencyAverage = new DashboardAverage();
 const frameRateAverage = new DashboardAverage();
 const nonSpatialFrames = new RollingRate();
 let renderToPhotonMs = 0;
+let deliverySettings: DeliverySettings = DEFAULT_DELIVERY_SETTINGS;
 const animate = (frameTime: number) => {
   frame = requestAnimationFrame(animate);
   if (document.hidden) return;
@@ -263,6 +265,7 @@ function activateConnection() {
     }
     current = state.status === "Error" ? { ...state, detail: `${address} — ${state.detail}` } : state;
   }, recording);
+  next.setDeliverySettings(deliverySettings);
   connection = next;
   opener.disabled = true;
   void next.connect(address, () => {
@@ -287,6 +290,20 @@ for (const id of ["view-angle", "view-zoom"]) element(id).oninput = () => {
 element("continuous-render").onchange = () => {
   const continuous = element<HTMLInputElement>("continuous-render").checked;
   spatial?.setContinuousRendering(continuous);
+};
+
+const maxMissInput = element<HTMLInputElement>("max-miss-percent");
+const fixedLeadInput = element<HTMLInputElement>("fixed-lead-ms");
+
+maxMissInput.oninput = () => {
+  if (!maxMissInput.validity.valid) return;
+  deliverySettings = { ...deliverySettings, maxMissPercent: maxMissInput.valueAsNumber };
+  connection?.setDeliverySettings(deliverySettings);
+};
+fixedLeadInput.oninput = () => {
+  if (!fixedLeadInput.validity.valid) return;
+  deliverySettings = { ...deliverySettings, fixedLeadMs: fixedLeadInput.value === "" ? undefined : fixedLeadInput.valueAsNumber };
+  connection?.setDeliverySettings(deliverySettings);
 };
 
 element<HTMLInputElement>("render-to-photon").oninput = () => {

@@ -4,7 +4,7 @@ import type { Request } from "./protocol";
 import { profiler } from "./performance";
 import type { DeliveryHealth } from "./delivery-health";
 import type { Recorder } from "./recording";
-import { PublicationTiming, scheduleNeedsUpdate, SCHEDULE_UPDATE_INTERVAL_MS } from "./publication-timing";
+import { PublicationTiming, scheduleNeedsUpdate, SCHEDULE_UPDATE_INTERVAL_MS, type DeliverySettings } from "./publication-timing";
 
 export type State = {
   status: "Disconnected" | "Connecting" | "Connected" | "Error";
@@ -292,6 +292,9 @@ export class Connection {
     this.session.requestProbe();
     this.flush();
   }
+  setDeliverySettings(settings: DeliverySettings) {
+    if (this.timing.configure(settings)) this.scheduleUpdates.clear();
+  }
   isAutomatic(id: number) { return this.automatic.has(id); }
 
   // Called at the point the viewer consumes the latest samples for a frame.
@@ -309,13 +312,14 @@ export class Connection {
         || [...this.replacements].some(([pending, previous]) => previous === id && this.session.pending.has(pending))) continue;
       const checked = this.scheduleUpdates.get(id);
       const early = checked !== undefined && now - checked < SCHEDULE_UPDATE_INTERVAL_MS;
-      if (early && (sub.computeLeadNs === undefined || !this.session.missedDeliveryBudget(id, sub.computeLeadNs, checked))) continue;
+      if (early && (this.timing.fixedLeadMs !== undefined || sub.computeLeadNs === undefined || !this.session.missedDeliveryBudget(id, sub.computeLeadNs, checked))) continue;
       const pathMs = this.session.deliveryLeadMs(id);
       const next = this.timing.schedule(schedule, now, renderToPhotonMs, this.session.clockEstimate(now),
         this.session.networkLatency(now), this.session.capabilities!.groups[group], sub, pathMs);
       if (!next || (early && (next.interval !== schedule.interval || next.computeLeadNs <= sub.computeLeadNs!))) continue;
       this.scheduleUpdates.set(id, now);
-      if (sub.computeLeadNs !== undefined && !scheduleNeedsUpdate(schedule, next)) continue;
+      const leadChangedOnRequest = checked === undefined && sub.computeLeadNs !== next.computeLeadNs;
+      if (sub.computeLeadNs !== undefined && !leadChangedOnRequest && !scheduleNeedsUpdate(schedule, next)) continue;
       this.session.changeSchedule(id, next, now, next.computeLeadNs);
       if (!this.flush()) return;
     }

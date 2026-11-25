@@ -102,6 +102,38 @@ export async function checkAutomaticPublicationTiming(page) {
       const c = window.publicationTimingCheck.connection;
       return [...c.session.active.values()].find(s => s.request.group === 0).request.id;
     });
+    const missRate = page.getByRole("spinbutton", { name: /Max miss rate target/ });
+    const fixedLead = page.getByRole("spinbutton", { name: /Fixed publication lead/ });
+    assert.equal(await missRate.inputValue(), "5");
+    assert.equal(await fixedLead.getAttribute("placeholder"), "Auto");
+    assert.equal(await fixedLead.inputValue(), "");
+    for (const target of ["0", "100", "2.5"]) {
+      await missRate.fill(target);
+      assert.equal(await page.evaluate(() => window.publicationTimingCheck.connection.timing.settings.maxMissPercent), Number(target));
+    }
+    for (const invalid of ["101", "-1", ""]) {
+      await missRate.fill(invalid);
+      assert.equal(await missRate.evaluate(input => input.validity.valid), false);
+      assert.equal(await page.evaluate(() => window.publicationTimingCheck.connection.timing.settings.maxMissPercent), 2.5);
+    }
+    await missRate.fill("5");
+    for (const lead of [2, 8, 2.125, 2, 0]) {
+      await fixedLead.fill(String(lead));
+      await page.waitForFunction(({ id, lead }) => {
+        const { connection, updates } = window.publicationTimingCheck;
+        const active = [...connection.session.active.values()].filter(sub => connection.isAutomatic(sub.request.id));
+        return active.length > 0 && active.every(sub => sub.computeLeadNs === BigInt(Math.round(lead * 1e6)))
+          && updates.findLast(update => update.id === id)?.delay === lead;
+      }, { id: initial, lead });
+    }
+    await fixedLead.fill("-1");
+    assert.equal(await fixedLead.evaluate(input => input.validity.valid), false);
+    assert.equal(await page.evaluate(() => window.publicationTimingCheck.connection.timing.fixedLeadMs), 0);
+    await fixedLead.fill("");
+    await page.waitForFunction(id => {
+      const { connection, updates } = window.publicationTimingCheck;
+      return connection.session.active.get(id)?.computeLeadNs > 0n && updates.findLast(update => update.id === id)?.delay > 0;
+    }, initial);
     await page.locator("#render-to-photon").fill("60");
     await page.waitForFunction(id => window.publicationTimingCheck.updates.some(u => u.id === id && u.delay >= 63 && u.delay < 90), initial);
     const automated = await page.evaluate(id => window.publicationTimingCheck.updates.findLast(u => u.id === id), initial);
@@ -114,9 +146,17 @@ export async function checkAutomaticPublicationTiming(page) {
     await page.locator('subscription-editor [data-action="apply"]').click();
     await page.waitForFunction(id => window.publicationTimingCheck.updates.findLast(u => u.id === id)?.delay === 5, initial);
     const manualCount = await page.evaluate(id => window.publicationTimingCheck.updates.filter(u => u.id === id).length, initial);
+    await missRate.fill("1");
+    await fixedLead.fill("2");
+    await page.waitForFunction(() => {
+      const { connection } = window.publicationTimingCheck;
+      return [...connection.session.active.values()].some(sub => connection.isAutomatic(sub.request.id) && sub.computeLeadNs === 2_000_000n);
+    });
     await page.locator("#render-to-photon").fill("0");
     await page.waitForTimeout(1200);
     assert.equal(await page.evaluate(id => window.publicationTimingCheck.updates.filter(u => u.id === id).length, initial), manualCount, "Automatic updates respect manual control");
+    await fixedLead.fill("");
+    await missRate.fill("5");
     await page.locator('subscription-editor [data-field="automatic"]').check();
     await page.locator('subscription-editor [data-action="apply"]').click();
     await page.waitForFunction(id => window.publicationTimingCheck.connection.isAutomatic(id), initial);
@@ -173,6 +213,8 @@ export async function checkAutomaticPublicationTiming(page) {
     });
     assert.ok(Math.abs(retargeted.after - retargeted.before - 0.25) < 1e-6, "A new prediction of the same acquisition must update the rendered pose");
   } finally {
+    await page.locator("#fixed-lead-ms").fill("");
+    await page.locator("#max-miss-percent").fill("5");
     await page.locator("#render-to-photon").fill("0");
     await page.evaluate(() => { window.publicationTimingCheck.restore(); delete window.publicationTimingCheck; });
   }

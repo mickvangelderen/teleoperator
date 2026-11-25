@@ -218,6 +218,48 @@ test("automatic schedules encode bounded updates, preserve delivery health, and 
   } finally { c.close(); Object.assign(globalThis, { RTCPeerConnection: original }); }
 });
 
+test("live delivery settings replace the complete automatic compute lead on the next frame", context => {
+  context.mock.method(performance, "now", () => 1000);
+  const original = globalThis.RTCPeerConnection;
+  Object.assign(globalThis, { RTCPeerConnection: Peer });
+  const c = connection({ ...caps(), groups: [100] });
+  try {
+    c.publish(request, true); receiveFixture(c.session, { tag: 5, id: 1 });
+    c.publish(request, false); receiveFixture(c.session, { tag: 5, id: 2 });
+    const automatic = c.session.active.get(1)!, manual = c.session.active.get(2)!;
+    const manualTiming = { ...manual.request };
+    setClock(c.session, { offset: 0n, delay: 2_000_000n, at: 1000 });
+    let now = timingFrames(c, 1000, 20, 13, 10);
+    const estimated = automatic.computeLeadNs!;
+    const effectPhase = () => (automatic.request.phase + automatic.request.predictionOffset) % automatic.request.interval;
+    const reference = effectPhase();
+    for (const lead of [2, 2.125, 0, 17.5, 0.001]) {
+      c.setDeliverySettings({ maxMissPercent: 5, fixedLeadMs: lead });
+      now += 10; c.frame(now, now, 20);
+      assert.equal(automatic.computeLeadNs, BigInt(Math.round(lead * 1e6)));
+      assert.equal(decodeSchedule(updates().at(-1)!).delay, automatic.computeLeadNs! + 20_000_000n);
+      assert.equal(effectPhase(), reference, "The intended effect is independent of how early publication occurs");
+    }
+    c.setDeliverySettings({ maxMissPercent: 5 }); now += 10; c.frame(now, now, 20);
+    assert.equal(automatic.computeLeadNs, estimated);
+    // On an accepted subscription, use first receipts whose upper tail exceeds
+    // the cold decode and transit allowances. Both directions retime immediately.
+    for (let i = 0; i < 20; i++) {
+      const slot = BigInt(now - 500 + i * 10) * 1_000_000n;
+      automatic.deliveryObservations.push({ slot, acquired: slot, arrivedAt: Number(slot) / 1e6 + (i < 15 ? 1 : 7) });
+    }
+    for (const [maxMissPercent, lead] of [[0, 8], [100, 4], [10, 8]]) {
+      c.setDeliverySettings({ maxMissPercent });
+      now += 10; c.frame(now, now, 20);
+      assert.equal(automatic.computeLeadNs, BigInt(lead) * 1_000_000n);
+      assert.equal(decodeSchedule(updates().at(-1)!).delay, automatic.computeLeadNs! + 20_000_000n);
+    }
+    assert.ok(updates().every(bytes => decodeSchedule(bytes).id === 1));
+    assert.equal(manual.computeLeadNs, undefined);
+    assert.deepEqual(manual.request, manualTiming);
+  } finally { c.close(); Object.assign(globalThis, { RTCPeerConnection: original }); }
+});
+
 test("retained acquisitions and skipped slots do not advance the automatic publication phase", context => {
   context.mock.method(performance, "now", () => 1000);
   const original = globalThis.RTCPeerConnection;

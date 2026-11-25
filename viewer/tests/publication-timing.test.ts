@@ -214,4 +214,16 @@ test("delivery timing uses distinct continuous acquisitions independently of rep
   for (let i = 0; i < 8; i++) steady.received(0.3, later);
   const next = steady.schedule(request, later, 0, { ...clock, at: later }, 2, 100, sub)!;
   assert.equal(next.computeLeadNs - baseline.computeLeadNs, ns(4));
+  const plan = () => steady.schedule(request, later, 0, { ...clock, at: later }, 2, 100, sub)!;
+  for (const [maxMissPercent, added] of [[100, 0], [10, 0], [2.5, 4], [0, 10], [5, 4]]) {
+    steady.configure({ maxMissPercent });
+    assert.equal(plan().computeLeadNs - baseline.computeLeadNs, ns(added));
+  }
+  for (const invalid of [-1, 101, NaN, Infinity]) {
+    assert.throws(() => steady.configure({ maxMissPercent: invalid }), RangeError);
+  }
+  for (const invalid of [-1, NaN, Infinity, Number.MAX_VALUE]) {
+    assert.throws(() => steady.configure({ maxMissPercent: 50, fixedLeadMs: invalid }), RangeError);
+  }
+  assert.equal(plan().computeLeadNs, next.computeLeadNs, "Invalid edits preserve the last valid settings");
 });
