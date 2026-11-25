@@ -138,6 +138,7 @@ fn wakeup_history_expires_old_timer_observations_at_the_configured_length() {
     let sub = subscribe(&mut peer(), 1, 1, 20 * MS, 10 * MS);
     poll.insert(1, &sub, &PollingDomain::default().establish(|| {}));
     poll.woke(0, MS / 2);
+    assert_eq!(poll.plan().wake(), Some(10 * MS - MS));
     for _ in 0..4 {
         poll.woke(MS, MS + 10);
     }

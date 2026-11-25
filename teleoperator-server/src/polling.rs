@@ -289,12 +289,13 @@ impl PollDelivery {
 
 impl PollingLoop {
     /// Estimate timer lateness using the largest of the last `length` actual
-    /// wake observations. Query and outgoing-queue estimates use their own histories.
+    /// wake observations. Retain the initial 1 ms estimate until one full
+    /// history of actual wakes has arrived. Query and queue histories are independent.
     pub fn with_wakeup_history(length: NonZeroUsize) -> Self {
         Self {
             allowance: Estimate {
                 limit: length,
-                ..Default::default()
+                samples: VecDeque::from([MIN_SLEEP_NS]),
             },
             ..Default::default()
         }

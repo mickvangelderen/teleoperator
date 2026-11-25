@@ -1,11 +1,13 @@
 use crate::body::{self, Body, Skeleton};
 use crate::inputs::{self, Input};
 use crate::protocol::{
-    MIN_SLEEP_NS, PollPlan, PollQuery, PollStep, PollingConnection, PollingDomain, PollingLoop,
+    MIN_SLEEP_NS, PollCompletion, PollPlan, PollQuery, PollStep, PollingConnection, PollingDomain,
+    PollingLoop,
 };
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc,
 };
 use std::{collections::BTreeMap, io};
 use tokio::sync::watch;
@@ -34,14 +36,14 @@ pub const SOURCES: [&str; 5] = ["head", "left/aim", "left/grip", "right/aim", "r
 struct Demand {
     group: Group,
     request: crate::protocol::Request,
-    catalog: crate::publication::Catalog,
+    catalog: Mutex<crate::publication::Catalog>,
     publication: Arc<Mutex<crate::protocol::PublicationState>>,
 }
 #[derive(Default)]
 struct Demands {
     next_id: u64,
     planner: PollingLoop,
-    entries: BTreeMap<u64, Demand>,
+    entries: BTreeMap<u64, Arc<Demand>>,
 }
 pub struct SubscriptionSamples {
     hub: Arc<Hub>,
@@ -56,68 +58,115 @@ impl Drop for SubscriptionSamples {
     }
 }
 
-/// A pass and its interruptible timer, shared by the synthetic and OpenXR source paths.
+struct Acquired {
+    lease: Arc<Demand>,
+    sample: Arc<Sample>,
+    completion: PollCompletion,
+}
+
+impl Acquired {
+    fn encode(self, hub: &Hub) {
+        let mut catalog = self.lease.catalog.lock().unwrap();
+        catalog.refresh_skeleton(hub, &self.sample);
+        let encoded = catalog.encode_acquisition(&self.lease.request, &self.sample);
+        drop(catalog);
+        let reference = hub.reference_version.lock().unwrap();
+        if hub.available.load(Ordering::SeqCst)
+            && (self.lease.group == Group::Rest || self.sample.reference_version == *reference)
+        {
+            self.completion.finish(encoded);
+        }
+        drop(reference);
+        hub.notify();
+    }
+}
+
+/// One device polling thread and one bounded FIFO encoder. Device queries never
+/// wait for the normal encoding and transport preparation of the preceding slot.
 pub(crate) struct Poller<'a> {
     hub: &'a Hub,
+    encoder: mpsc::SyncSender<Acquired>,
     revision: u64,
     plan: Option<PollPlan>,
 }
 impl<'a> Poller<'a> {
-    pub fn new(hub: &'a Hub) -> Self {
-        Self {
+    pub fn new(scope: &'a std::thread::Scope<'a, '_>, hub: &'a Hub) -> io::Result<Self> {
+        // The four acquisition groups can form one due batch. A saturated
+        // encoder applies backpressure to the poller, preserving observations.
+        let (encoder, work) = mpsc::sync_channel::<Acquired>(4);
+        std::thread::Builder::new()
+            .name("publication-encoder".into())
+            .spawn_scoped(scope, move || {
+                for acquired in work {
+                    acquired.encode(hub);
+                }
+            })?;
+        Ok(Self {
             hub,
+            encoder,
             revision: 0,
             plan: None,
+        })
+    }
+
+    /// Return to the device loop on a control wake, including during an idle wait.
+    pub fn next(&mut self) -> io::Result<Option<(PollQuery, Group)>> {
+        let mut expiry = None;
+        loop {
+            let mut demands = self.hub.demands.lock().unwrap();
+            let revision = self.hub.schedule_revision.load(Ordering::Acquire);
+            let timer = expiry.take().filter(|_| self.revision == revision);
+            let mut sleep = None;
+            if self.plan.is_none() || self.revision != revision {
+                self.revision = revision;
+                let plan = demands.planner.plan();
+                match plan.wake() {
+                    None => {
+                        self.plan = None;
+                        drop(demands);
+                        self.hub.deadline.wait(None)?;
+                        return Ok(None);
+                    }
+                    Some(wake) if wake.saturating_sub(self.hub.now() as u64) > MIN_SLEEP_NS => {
+                        sleep = Some(wake)
+                    }
+                    _ => {}
+                }
+                self.plan = Some(plan);
+            }
+            if sleep.is_none() {
+                let now = self.hub.now() as u64;
+                if let Some(wake) = timer {
+                    // The acquisition thread is now ready to dispatch, including a late skip.
+                    demands.planner.woke(wake, now);
+                }
+                match demands.planner.next(self.plan.as_mut().unwrap(), now) {
+                    PollStep::Idle => self.plan = None,
+                    PollStep::Skipped => {}
+                    PollStep::WaitUntil(wake) => sleep = Some(wake),
+                    PollStep::Query(query) => {
+                        let group = demands.entries[&query.key].group;
+                        return Ok(Some((query, group)));
+                    }
+                }
+            }
+            drop(demands);
+            let Some(wake) = sleep else { return Ok(None) };
+            if !self.hub.deadline.wait(Some(wake))? {
+                return Ok(None);
+            }
+            expiry = Some(wake);
         }
     }
 
-    /// Return to the caller after every wake so device lifecycle commands and shutdown
-    /// are processed even when the polling loop has no active subscriptions.
-    pub fn next(&mut self) -> io::Result<Option<(PollQuery, Group)>> {
-        let mut demands = self.hub.demands.lock().unwrap();
-        let revision = self.hub.schedule_revision.load(Ordering::Acquire);
-        let now = self.hub.now() as u64;
-        let mut sleep = None;
-        if self.plan.is_none() || self.revision != revision {
-            self.revision = revision;
-            let plan = demands.planner.plan();
-            match plan.wake() {
-                None => {
-                    self.plan = None;
-                    drop(demands);
-                    self.hub.deadline.wait(None)?;
-                    return Ok(None);
-                }
-                Some(wake) if wake.saturating_sub(now) > MIN_SLEEP_NS => sleep = Some(wake),
-                _ => {}
-            }
-            self.plan = Some(plan);
+    pub fn complete(&self, query: PollQuery, sample: crate::protocol::Result<Arc<Sample>>) {
+        if let Some(work) = self.hub.acquired(query, sample, self.hub.now() as u64) {
+            // Blocking only when the single encoder has fallen a full batch behind
+            // bounds memory and preserves every observation, including A→B→A.
+            self.encoder
+                .send(work)
+                .expect("Publication encoder stopped");
         }
-        if sleep.is_none() {
-            match demands
-                .planner
-                .next(self.plan.as_mut().unwrap(), self.hub.now() as u64)
-            {
-                PollStep::Idle => self.plan = None,
-                PollStep::Skipped => {}
-                PollStep::WaitUntil(wake) => sleep = Some(wake),
-                PollStep::Query(query) => {
-                    let group = demands.entries[&query.key].group;
-                    return Ok(Some((query, group)));
-                }
-            }
-        }
-        drop(demands);
-        if let Some(wake) = sleep {
-            if self.hub.deadline.wait(Some(wake))? {
-                let actual = self.hub.now() as u64;
-                let mut demands = self.hub.demands.lock().unwrap();
-                if self.revision == self.hub.schedule_revision.load(Ordering::Acquire) {
-                    demands.planner.woke(wake, actual);
-                }
-            }
-        }
-        Ok(None)
     }
 }
 
@@ -208,11 +257,10 @@ impl Hub {
             #[cfg(any(target_os = "android", test))]
             observed_inputs: Mutex::new(Vec::new()),
             updates: watch::channel(()).0,
-            // Quest encodes and hands each acquisition to its peer before starting
-            // the next query. Closely spaced slots need time for that serial work
-            // even when the kernel timer wakes within a few tens of microseconds.
             demands: Mutex::new(Demands {
-                planner: PollingLoop::with_min_wakeup_allowance(350_000),
+                // The Android acquisition thread sees infrequent scheduler jitter.
+                // Retain recent actual timer lateness across several seconds of polling.
+                planner: PollingLoop::with_wakeup_history(std::num::NonZeroUsize::new(256).unwrap()),
                 ..Default::default()
             }),
         })
@@ -232,10 +280,10 @@ impl Hub {
         let demand = Demand {
             group,
             request: subscription.request.clone(),
-            catalog: catalog.clone(),
+            catalog: Mutex::new(catalog.clone()),
             publication: subscription.publication.clone(),
         };
-        demands.entries.insert(id, demand);
+        demands.entries.insert(id, Arc::new(demand));
         demands.planner.insert(id, subscription, connection);
         self.reschedule();
         SubscriptionSamples {
@@ -247,18 +295,32 @@ impl Hub {
         self.schedule_revision.fetch_add(1, Ordering::Release);
         self.deadline.notify().expect("Wake acquisition loop");
     }
-    pub(crate) fn complete(&self, query: PollQuery, sample: crate::protocol::Result<Arc<Sample>>) {
+    fn acquired(
+        &self,
+        query: PollQuery,
+        sample: crate::protocol::Result<Arc<Sample>>,
+        now: u64,
+    ) -> Option<Acquired> {
         let mut demands = self.demands.lock().unwrap();
-        let Some(demand) = demands.entries.get_mut(&query.key) else {
-            return;
-        };
-        let encoded = sample.and_then(|sample| {
-            demand.catalog.refresh_skeleton(self, &sample);
-            demand.catalog.encode_acquisition(&demand.request, &sample)
-        });
-        demands.planner.complete(query, encoded, self.now() as u64);
-        drop(demands);
-        self.notify();
+        let lease = demands.entries.get(&query.key)?.clone();
+        match sample {
+            Ok(sample) => {
+                let completion = demands
+                    .planner
+                    .acquired(query, sample.acquired_at as u64, now)?;
+                Some(Acquired {
+                    lease,
+                    sample,
+                    completion,
+                })
+            }
+            Err(reason) => {
+                demands.planner.complete(query, Err(reason), now);
+                drop(demands);
+                self.notify();
+                None
+            }
+        }
     }
     pub fn next_skeleton_version(&self) -> u64 {
         self.next_skeleton.fetch_add(1, Ordering::SeqCst)
@@ -453,17 +515,19 @@ pub async fn synthetic(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
     // source query never holds up the async transport or its shutdown handler.
     let source = hub.clone();
     let stop = shutdown.clone();
-    let mut task = tokio::task::spawn_blocking(move || -> io::Result<()> {
-        let mut poller = Poller::new(&source);
-        while !*stop.borrow() && stop.has_changed().is_ok() {
-            if let Some((query, group)) = poller.next()? {
-                let sample = i64::try_from(query.target)
-                    .map(|target| synthetic_sample(&source, group, target, &skeleton))
-                    .map_err(|_| "Prediction target exceeds source clock range".to_string());
-                source.complete(query, sample);
+    let mut task = tokio::task::spawn_blocking(move || {
+        std::thread::scope(|scope| -> io::Result<()> {
+            let mut poller = Poller::new(scope, &source)?;
+            while !*stop.borrow() && stop.has_changed().is_ok() {
+                if let Some((query, group)) = poller.next()? {
+                    let sample = i64::try_from(query.target)
+                        .map(|target| synthetic_sample(&source, group, target, &skeleton))
+                        .map_err(|_| "Prediction target exceeds source clock range".to_string());
+                    poller.complete(query, sample);
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     });
     let result = tokio::select! {
         result = &mut task => result,
@@ -620,10 +684,10 @@ mod tests {
                 }),
                 &[],
                 None,
-                hub.now(),
+                slot as i64,
                 Some(work.target as i64),
             );
-            hub.complete(work, Ok(sample));
+            hub.acquired(work, Ok(sample), slot).unwrap().encode(&hub);
         };
         assert!(state.lock().unwrap().candidate().is_none());
         capture(5_000_000, false);
@@ -648,7 +712,19 @@ mod tests {
         let (hub, catalog, mut session) = subscription_fixture();
         let connection = hub.polling_domain.establish(|| {});
         let lease = hub.subscribe(&session.active[&7], &catalog, &connection);
-        let work = query_at(&hub, 5_000_000);
+        let capture = |work: PollQuery| {
+            let slot = work.slot;
+            let sample = hub.acquire(
+                Group::Poses,
+                &std::array::from_fn(|_| Pose::default()),
+                &[],
+                None,
+                slot as i64,
+                Some(work.target as i64),
+            );
+            hub.acquired(work, Ok(sample), slot).unwrap()
+        };
+        let work = capture(query_at(&hub, 5_000_000));
         session
             .handle(
                 Message::UpdateSchedule {
@@ -663,9 +739,7 @@ mod tests {
             )
             .unwrap();
         hub.reschedule();
-        let skeleton = body::synthetic_skeleton();
-        let sample = synthetic_sample(&hub, Group::Poses, work.target as i64, &skeleton);
-        hub.complete(work, Ok(sample));
+        work.encode(&hub);
         assert!(
             session.active[&7]
                 .publication
@@ -676,14 +750,14 @@ mod tests {
         );
         let work = query_at(&hub, 33_000_000);
         assert_eq!(work.target, 42_000_000);
+        let work = capture(work);
         let request = session.active[&7].request.clone();
         session
             .handle(Message::Subscribe(request), 32_000_000)
             .unwrap();
         drop(lease);
         let _replacement = hub.subscribe(&session.active[&7], &catalog, &connection);
-        let sample = synthetic_sample(&hub, Group::Poses, work.target as i64, &skeleton);
-        hub.complete(work, Ok(sample));
+        work.encode(&hub);
         assert!(
             session.active[&7]
                 .publication
@@ -734,8 +808,8 @@ mod tests {
             &hub.polling_domain.establish(|| {}),
         );
         let demands = hub.demands.lock().unwrap();
-        let first = &demands.entries[&a.id].catalog;
-        let second = &demands.entries[&b.id].catalog;
+        let first = demands.entries[&a.id].catalog.lock().unwrap();
+        let second = demands.entries[&b.id].catalog.lock().unwrap();
         assert!(Arc::ptr_eq(&first.capabilities, &second.capabilities));
         assert!(Arc::ptr_eq(&first.sources, &second.sources));
         assert!(Arc::ptr_eq(&first.capabilities, &session.capabilities));

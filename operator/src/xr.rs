@@ -173,11 +173,12 @@ pub fn run(
             received.recv()?;
             Ok(())
         };
+        let poller = Poller::new(scope, hub)?;
         let sampler = std::thread::Builder::new()
             .name("xr-acquisition".into())
             .spawn_scoped(scope, || -> std::io::Result<()> {
                 let commands = commands;
-                let mut poller = Poller::new(hub);
+                let mut poller = poller;
                 let mut tracker = None;
                 let mut retry_body = Instant::now();
                 let mut running = false;
@@ -214,7 +215,7 @@ pub fn run(
                         (None, Group::Body, None)
                     } else if let Some((query, group)) = poller.next()? {
                         let Ok(target) = i64::try_from(query.target) else {
-                            hub.complete(
+                            poller.complete(
                                 query,
                                 Err("Prediction target exceeds source clock range".into()),
                             );
@@ -346,7 +347,7 @@ pub fn run(
                         ))
                     })();
                     if let Some(query) = query {
-                        hub.complete(query, sample);
+                        poller.complete(query, sample);
                     } else if sample.is_ok() {
                         hub.notify();
                     }
