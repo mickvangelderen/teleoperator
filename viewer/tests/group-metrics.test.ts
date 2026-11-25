@@ -95,6 +95,27 @@ test("a fresh publication arriving just after every intended frame misses every 
   }
 });
 
+test("two acquisitions delivered between consumption frames can belong to adjacent publication slots", () => {
+  const s = session(), metrics = new GroupMetrics(), sub = subscribe(s, 1, 1);
+  const slot = 85_931_123_270n, interval = 9_991_667n;
+  s.changeSchedule(1, { interval, phase: slot % interval, predictionOffset: 3_767_132n });
+  setClock(s, { at: 0, offset: 56_011_592_456n, delay: 3_886_319n });
+  const frame = (now: number) => { s.consume(now); return metrics.update(s, now); };
+  frame(29_916);
+  // Input publications and compute callbacks from the same device trace as
+  // the pose test. Both acquisitions independently round to the earlier slot.
+  const first = 85_920_852_153n, second = 85_925_624_914n;
+  for (const [at, acquired] of [[29_916.1, first], [29_916.4, second]] as const) {
+    const bytes = Buffer.alloc(21);
+    bytes.writeUInt32LE(1); bytes.writeBigUInt64LE(acquired, 4); bytes.writeBigUInt64LE(NON_MAX, 12);
+    assert.ok(s.tracking(bytes, at));
+  }
+  assert.equal(sub.bundles[0]?.previousAcquisition, first);
+  frame(29_924.5);
+  assert.equal(frame(29_933.9).missRate, 0);
+  assert.equal(frame(29_943.5).missRate, 50, "The same acquisition is now one slot old");
+});
+
 test("overlapping subscriptions in a group pool their own deadlines and use the selected prediction", () => {
   const s = session(), metrics = new GroupMetrics(), slow = subscribe(s, 1, 0);
   s.changeSchedule(1, timing(50)); subscribe(s, 2, 0); s.changeSchedule(2, timing(100));

@@ -61,7 +61,7 @@ export class GroupMetrics {
         const snapshot = staleBundle(sub, 0, now) ? undefined : selectedBundle(sub, 0);
         let missWindow = this.missWindows.get(sub);
         if (!missWindow) { missWindow = new SampleMissWindow(); this.missWindows.set(sub, missWindow); }
-        const counts = missWindow.update(now, serverNow, sub.request, snapshot?.packet.timestamp, displayDelay);
+        const counts = missWindow.update(now, serverNow, sub.request, snapshot, displayDelay);
         missed += counts.missed; expected += counts.expected;
         if (!snapshot) { missing = true; continue; }
         const packet = snapshot.packet;

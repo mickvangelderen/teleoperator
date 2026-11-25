@@ -6,7 +6,7 @@ import { DeliveryBaseline, stalledAcquisition, summarizeDeliveryHealth } from ".
 import type { StreamDeliveryHealth } from "./delivery-health";
 import { BROWSER_CLOCK_PRECISION_NS, type ClockEstimate } from "./clock";
 
-type ReceivedPrediction = { packet: Packet; values: Value[]; arrivedAt: number; acquiredAtArrival: number; position: bigint };
+type ReceivedPrediction = { packet: Packet; values: Value[]; arrivedAt: number; acquiredAtArrival: number; position: bigint; previousAcquisition?: bigint };
 export type ReceivedBundle = ReceivedPrediction & { predictions: ReceivedPrediction[]; consumed?: ReceivedPrediction };
 export type Subscription = {
   request: Request; generation: number; scheduleChangedAt?: number; packet?: Packet; arrivedAt?: number; acquiredAtArrival?: number;
@@ -238,7 +238,8 @@ export class Session {
       const values = change.values.map((value, i) => displayValue(value, selections[i].format));
       packet.bundles[index] = values;
       const acquired = !previous || packet.timestamp > previous.packet.timestamp;
-      const received = { packet, values, position: change.position, arrivedAt, acquiredAtArrival: acquired ? arrivedAt : previous.acquiredAtArrival };
+      const received = { packet, values, position: change.position, arrivedAt, acquiredAtArrival: acquired ? arrivedAt : previous.acquiredAtArrival,
+        previousAcquisition: acquired ? previous?.packet.timestamp : previous.previousAcquisition };
       // Retain the JS objects for Rust-selected prediction keys, so rendering needn't marshal joint values every frame.
       const predicted = packet.predictedFor !== null && packet.predictedFor > packet.timestamp;
       const predictions = predicted ? previous?.predictions ?? [] : [];
