@@ -23,13 +23,14 @@ impl Action {
             Self::Vector2(a) => xr::Binding::new(a, path),
         }
     }
-    pub fn sample(&self, session: &xr::Session<xr::OpenGlEs>, synchronized: bool) -> Input {
+    pub fn sample(&self, session: &xr::Session<xr::OpenGlEs>) -> Input {
         // shortcut: omit runtime change times until their server-epoch conversion is validated on Quest.
         match self {
             Self::Boolean(action) => action
                 .state(session, xr::Path::NULL)
                 .map(|s| Input {
-                    active: synchronized && s.is_active,
+                    state_available: true,
+                    active: s.is_active,
                     changed_at: None,
                     value: Value::Boolean {
                         value: s.current_state,
@@ -41,7 +42,8 @@ impl Action {
             Self::Scalar(action) => action
                 .state(session, xr::Path::NULL)
                 .map(|s| Input {
-                    active: synchronized && s.is_active && s.current_state.is_finite(),
+                    state_available: true,
+                    active: s.is_active && s.current_state.is_finite(),
                     changed_at: None,
                     value: Value::Scalar(s.current_state),
                 })
@@ -49,8 +51,8 @@ impl Action {
             Self::Vector2(action) => action
                 .state(session, xr::Path::NULL)
                 .map(|s| Input {
-                    active: synchronized
-                        && s.is_active
+                    state_available: true,
+                    active: s.is_active
                         && s.current_state.x.is_finite()
                         && s.current_state.y.is_finite(),
                     changed_at: None,

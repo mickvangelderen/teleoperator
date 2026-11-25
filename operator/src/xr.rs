@@ -198,8 +198,7 @@ pub fn run(
                     }
                     for acquisition in acquisitions {
                         let mut acquired_at = hub.now();
-                        // xrLocateSpace has no returned actual target timestamp.
-                        let represented_at = None;
+                        let mut represented_at = None;
                         let mut body = None;
                         let mut inputs = Vec::new();
                         let mut poses: [Pose; 5] = std::array::from_fn(|i| Pose {
@@ -213,16 +212,19 @@ pub fn run(
                             acquired_at = skeleton.acquired_at;
                             body = Some(crate::body::Body::inactive(skeleton));
                         } else if acquisition.group == Group::Inputs {
+                            // All action state reads refer to this sync, including unchanged inputs.
+                            let query_at = hub.now();
                             let synced = running
                                 && session
                                     .sync_actions(&[xr::ActiveActionSet::new(&actions)])
                                     .is_ok();
+                            represented_at = synced.then_some(query_at);
                             inputs = input_actions
                                 .iter()
                                 .zip(input_definitions)
                                 .map(|(action, definition)| {
-                                    if running {
-                                        action.sample(&session, synced)
+                                    if synced {
+                                        action.sample(&session)
                                     } else {
                                         crate::inputs::Input::inactive(definition.kind)
                                     }
@@ -308,6 +310,8 @@ pub fn run(
                                         if (i == 0 || poses[i].active == Some(true))
                                             && let Ok(location) = space.locate(&base, target_time)
                                         {
+                                            // requested is the locate time in the server clock.
+                                            represented_at = Some(requested);
                                             let p = location.pose.position;
                                             let q = location.pose.orientation;
                                             poses[i].position = [p.x, p.y, p.z];

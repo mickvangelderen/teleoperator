@@ -16,6 +16,8 @@ pub enum Value {
 }
 #[derive(Clone, Debug)]
 pub struct Input {
+    /// A successful state read can report an inactive action.
+    pub state_available: bool,
     pub active: bool,
     pub changed_at: Option<i64>,
     pub value: Value,
@@ -148,8 +150,17 @@ pub fn definitions() -> &'static [Definition] {
     &DEFINITIONS
 }
 impl Input {
+    pub fn usable(&self) -> bool {
+        self.active
+            && match &self.value {
+                Value::Boolean { .. } => true,
+                Value::Scalar(v) => v.is_finite() && (0.0..=1.0).contains(v),
+                Value::Vector2(v) => v.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)),
+            }
+    }
     pub fn inactive(kind: InputType) -> Self {
         Self {
+            state_available: false,
             active: false,
             changed_at: None,
             value: match kind {
@@ -195,6 +206,7 @@ mod tests {
     #[test]
     fn full_width_counters_wrap_and_inactive_samples_retain_counts() {
         let old = Input {
+            state_available: true,
             active: true,
             changed_at: None,
             value: Value::Boolean {
@@ -204,6 +216,7 @@ mod tests {
             },
         };
         let mut current = Input {
+            state_available: true,
             active: true,
             changed_at: None,
             value: Value::Boolean {
@@ -254,6 +267,7 @@ mod tests {
             (true, true, (2, 1)),
         ] {
             let mut input = Input {
+                state_available: true,
                 active,
                 changed_at: None,
                 value: Value::Boolean {

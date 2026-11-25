@@ -221,8 +221,8 @@ impl Hub {
                 .and_then(|t| i64::try_from(t).ok());
             batches.entry((demand.group, target)).or_default().push(id);
         }
-        // Observe action edges continuously, even without subscriptions. Inputs
-        // have no prediction target, so all leases share one acquisition.
+        // Observe action edges continuously, even without subscriptions. All input
+        // leases share the current action state regardless of prediction offset.
         let inputs: Vec<_> = batches
             .keys()
             .copied()
@@ -352,12 +352,11 @@ impl Hub {
             *self.skeleton.lock().unwrap() = Some(body.skeleton.clone());
         }
         let (acquired_at, target_at) = match group {
-            Group::Poses => (acquired_at, target_at),
+            Group::Poses | Group::Inputs => (acquired_at, target_at),
             Group::Body => (
                 acquired_at,
                 body.filter(|b| b.active).and_then(|b| b.returned_at),
             ),
-            Group::Inputs => (acquired_at, None),
             Group::Rest => (body.map_or(acquired_at, |b| b.skeleton.acquired_at), None),
         };
         let version = *self.reference_version.lock().unwrap();
@@ -429,6 +428,7 @@ pub async fn synthetic(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
             let inputs = inputs::definitions()
                 .iter()
                 .map(|d| Input {
+                    state_available: true,
                     active: true,
                     changed_at: None,
                     value: match d.kind {
@@ -525,6 +525,7 @@ mod tests {
         let poses = std::array::from_fn(|_| Pose::default());
         for i in 0..12 {
             let input = Input {
+                state_available: true,
                 active: true,
                 changed_at: None,
                 value: inputs::Value::Boolean {

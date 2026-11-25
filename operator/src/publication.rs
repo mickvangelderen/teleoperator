@@ -42,6 +42,10 @@ impl Catalog {
                 Some(Source::Pose(i)) => {
                     sample.poses.get(*i).is_some_and(|p| pose_flags(p) & 3 != 0)
                 }
+                Some(Source::Input(i, field)) => sample
+                    .inputs
+                    .get(*i)
+                    .is_some_and(|input| input.state_available && (*field != 0 || input.usable())),
                 Some(Source::Joint(i)) => sample.body.as_ref().is_some_and(|b| {
                     b.active && b.joints.get(*i).is_some_and(|p| pose_flags(p) & 3 != 0)
                 }),
@@ -532,14 +536,7 @@ impl Catalog {
                 ) {
                     return None;
                 }
-                let usable = input.active
-                    && match &input.value {
-                        inputs::Value::Boolean { .. } => true,
-                        inputs::Value::Scalar(v) => v.is_finite() && (0.0..=1.0).contains(v),
-                        inputs::Value::Vector2(v) => {
-                            v.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
-                        }
-                    };
+                let usable = input.usable();
                 if *field == 3 {
                     return Some(Value::Bit(usable));
                 }
@@ -977,49 +974,111 @@ mod tests {
         );
     }
 
+    fn decode_sample(
+        catalog: &Catalog,
+        request: &Request,
+        sample: &Sample,
+    ) -> protocol::Publication {
+        let mut state = protocol::PublicationState::new(request, 0);
+        state.observe(catalog.encode_acquisition(request, sample).unwrap());
+        let bytes = protocol::encode(&Message::Publication(state.candidate().unwrap().body));
+        protocol::decode_publication(&bytes, &catalog.capabilities, request).unwrap()
+    }
+
     #[test]
-    fn prediction_metadata_comes_from_selected_available_live_sources() {
+    fn selected_valid_poses_publish_the_locate_target() {
         let hub = Hub::new("test");
         hub.initialized.store(true, Ordering::SeqCst);
-        let poses = std::array::from_fn(|_| Pose {
-            position: [0.; 3],
-            orientation: [0., 0., 0., 1.],
-            flags: 3,
-            active: Some(true),
-        });
-        hub.acquire(Group::Poses, &poses, &[], None, 100, Some(25_000_100));
         let catalog = Catalog::snapshot(&hub);
-        let sample = hub.latest(Group::Poses).unwrap();
-        let mut request = Request {
-            id: 1,
-            group: 0,
-            channel: 1,
-            interval: 5_000_000,
-            phase: 0,
-            prediction_offset: 0,
-            sequence_number_format: None,
-            bundles: vec![vec![SampleBinding {
-                descriptor: 0,
+        let mut poses = std::array::from_fn(|_| Pose::default());
+        let mut request = request_for(&catalog, Group::Poses as u32);
+        let target = Some(125);
+        for (i, id) in [
+            (0, "/user/head/input/pose"),
+            (1, "/user/hand/left/input/aim/pose"),
+        ] {
+            let descriptor = source_index(&catalog, id);
+            request.bundles[0] = vec![SampleBinding {
+                descriptor,
                 format: 10,
                 space: 2,
-            }]],
-        };
-        assert_eq!(catalog.predicted_for(&request, &sample), Some(25_000_100));
-        let mut inactive = sample.clone();
-        inactive.poses[0].active = Some(false);
-        assert_eq!(catalog.predicted_for(&request, &inactive), None);
-        inactive.poses[0].active = Some(true);
-        inactive.poses[0].flags = 0;
-        assert_eq!(catalog.predicted_for(&request, &inactive), None);
-        request.bundles[0][0] = SampleBinding {
+            }];
+            poses[i].active = (i > 0).then_some(true);
+            poses[i].flags = 2;
+            let sample = hub.acquire(Group::Poses, &poses, &[], None, 110, target);
+            let packet = decode_sample(&catalog, &request, &sample);
+            assert_eq!((packet.acquired_at, packet.predicted_for), (110, Some(125)));
+
+            poses[i].flags = 0;
+            let missing = hub.acquire(Group::Poses, &poses, &[], None, 111, target);
+            assert_eq!(
+                decode_sample(&catalog, &request, &missing).predicted_for,
+                None
+            );
+            poses[i].flags = 2;
+            if i > 0 {
+                poses[i].active = Some(false);
+                let inactive = hub.acquire(Group::Poses, &poses, &[], None, 112, target);
+                assert_eq!(
+                    decode_sample(&catalog, &request, &inactive).predicted_for,
+                    None
+                );
+            }
+        }
+        request.bundles[0] = vec![SampleBinding {
             descriptor: 1,
             format: 1,
             space: 0,
+        }];
+        let sample = hub.acquire(Group::Poses, &poses, &[], None, 112, target);
+        assert_eq!(
+            decode_sample(&catalog, &request, &sample).predicted_for,
+            None
+        );
+    }
+
+    #[test]
+    fn selected_action_states_publish_the_sync_time() {
+        let hub = Hub::new("test");
+        hub.initialized.store(true, Ordering::SeqCst);
+        let catalog = Catalog::snapshot(&hub);
+        let mut request = request_for(&catalog, Group::Inputs as u32);
+        request.prediction_offset = 25_000_000;
+        let mut inputs = input_samples();
+        let button = source_index(&catalog, "/user/hand/left/input/x/click");
+        let Source::Input(action, _) = catalog.sources[button as usize] else {
+            unreachable!()
         };
-        assert_eq!(catalog.predicted_for(&request, &sample), None);
-        let bytes = catalog.publication(&request, &sample, 100).unwrap();
-        assert_eq!(&bytes[4..12], &100u64.to_le_bytes());
-        assert_eq!(&bytes[12..20], &u64::MAX.to_le_bytes());
+        let poses = std::array::from_fn(|_| Pose::default());
+        let published_time = |inputs: &[inputs::Input], sync_time, id| {
+            let mut request = request.clone();
+            let descriptor = source_index(&catalog, id);
+            request.bundles[0].retain(|s| s.descriptor == descriptor);
+            let sample = hub.acquire(Group::Inputs, &poses, inputs, None, 150, sync_time);
+            let packet = decode_sample(&catalog, &request, &sample);
+            assert_eq!(packet.acquired_at, 150);
+            packet.predicted_for
+        };
+
+        let value = "/user/hand/left/input/x/click";
+        let active = "/user/hand/left/input/x/click/active";
+        let presses = "/user/hand/left/input/x/click/press_count";
+        inputs[action].state_available = true;
+        inputs[action].active = true;
+        for id in [value, active, presses] {
+            assert_eq!(published_time(&inputs, Some(123), id), Some(123));
+            assert_eq!(published_time(&inputs, None, id), None);
+        }
+        inputs[action].active = false;
+        assert_eq!(published_time(&inputs, Some(123), value), None);
+        for id in [active, presses] {
+            assert_eq!(published_time(&inputs, Some(123), id), Some(123));
+        }
+        // A different action's successful query cannot timestamp this failed read.
+        assert_eq!(
+            published_time(&inputs, Some(123), "/user/hand/right/input/a/click/active"),
+            None
+        );
     }
     #[test]
     fn rest_publications_convert_common_space_poses_to_parent_space() {
