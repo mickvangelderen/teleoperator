@@ -8,7 +8,7 @@ import type { Material, Object3D } from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { HDRLoader } from "three/addons/loaders/HDRLoader.js";
-import { BodyModel } from "./body-model";
+import { BodyModel, displayFlags } from "./body-model";
 import type { PoseFrame, JointHierarchy, BodyMeshFrame } from "./body-model";
 import { gripperTriggers, trackingQuality, type StandalonePose } from "./tracking-view";
 import { addGripper } from "./gripper";
@@ -44,7 +44,7 @@ export class SpatialView {
   private joints = new LineSegments(new BufferGeometry(), new LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.75, depthTest: false }));
   private jointPositions = new Float32BufferAttribute(new Float32Array(84 * 6), 3);
   private jointColors = new Float32BufferAttribute(new Float32Array(84 * 6), 3);
-  private latest: Parameters<SpatialView["update"]> = [null, [], false, null, undefined];
+  private latest: Parameters<SpatialView["update"]> = [null, [], null, undefined];
   private environment?: ReturnType<PMREMGenerator["fromEquirectangular"]>;
 
   constructor(private surface: HTMLElement, private status: (message: string) => void) {
@@ -159,9 +159,9 @@ export class SpatialView {
 
   setView(view: string, zoom: number) {
     this.view = view; this.zoom = zoom;
-    const [, , , body] = this.latest;
+    const [, , body] = this.latest;
     const points = (body?.active ? body.poses : [])
-      .filter(p => (p.flags & 2) && p.active !== false)
+      .filter(p => (displayFlags(p) & 2) && p.active !== false)
       .map(p => new Vector3(...p.position));
     for (const { group } of this.poses.values()) {
       if (group.visible) points.push(group.position);
@@ -187,16 +187,16 @@ export class SpatialView {
 
   reframe() { this.framed = 0; this.invalidate(); }
 
-  update(sample: { poses: StandalonePose[] } | null, sources: string[], late: boolean, body: PoseFrame | null = null, skeleton?: JointHierarchy, bodyMesh?: BodyMeshFrame) {
+  update(sample: { poses: StandalonePose[] } | null, sources: string[], body: PoseFrame | null = null, skeleton?: JointHierarchy, bodyMesh?: BodyMeshFrame) {
     const previous = this.latest;
-    if (sample === previous[0] && sources.length === previous[1].length && sources.every((source, i) => source === previous[1][i]) && late === previous[2] && body === previous[3] && skeleton === previous[4] && bodyMesh === previous[5]) return;
-    this.latest = [sample, sources, late, body, skeleton, bodyMesh];
+    if (sample === previous[0] && sources.length === previous[1].length && sources.every((source, i) => source === previous[1][i]) && body === previous[2] && skeleton === previous[3] && bodyMesh === previous[4]) return;
+    this.latest = [sample, sources, body, skeleton, bodyMesh];
     this.stateDirty = true;
     this.invalidate();
   }
 
   private applyState() {
-    const [sample, sources, late, body = null, skeleton, bodyMesh] = this.latest;
+    const [sample, sources, body = null, skeleton, bodyMesh] = this.latest;
     let count = 0;
     for (const name of sources) {
       if (this.poses.has(name)) continue;
@@ -221,11 +221,11 @@ export class SpatialView {
       tint(object.shape, jointColor(pose.orientationTracked, pose.stale || !(pose.flags & 1)));
     }
     this.surface.dataset.poseCount = String(count);
-    this.body?.update(this.meshEnabled ? bodyMesh?.sample ?? null : null, bodyMesh?.skeleton);
-    if (this.body) tint(this.body.root, late ? trackingColors.late : undefined);
+    this.body?.update(this.meshEnabled ? bodyMesh?.sample ?? null : null, bodyMesh?.skeleton,
+      (mesh, state) => tint(mesh, state && trackingColors[state]));
     this.surface.dataset.bodyMesh = String(!!this.body?.root.visible);
     // Connectivity and joint count come from the advertised skeleton.
-    const visible = body?.active ? body.poses.filter(p => p.flags & 2) : [];
+    const visible = body?.active ? body.poses.filter(p => displayFlags(p) & 2) : [];
     const points = visible.flatMap(p => p.position);
     if (points.length > this.bodyPositions.array.length) {
       this.bodyPositions = new Float32BufferAttribute(new Float32Array(points.length), 3);
@@ -234,7 +234,7 @@ export class SpatialView {
       this.bodyPoints.geometry.setAttribute("color", this.bodyColors);
     }
     this.bodyPositions.array.set(points); this.bodyPositions.needsUpdate = true;
-    visible.forEach((pose, i) => jointColor(pose.tracked, late).toArray(this.bodyColors.array, i * 3));
+    visible.forEach((pose, i) => jointColor(pose.tracked, !!pose.stale || !(pose.flags & 2)).toArray(this.bodyColors.array, i * 3));
     this.bodyColors.needsUpdate = true;
     this.bodyPoints.geometry.setDrawRange(0, points.length / 3);
     const lines: number[] = [], colors: number[] = [];
@@ -242,11 +242,11 @@ export class SpatialView {
       const ids = new Map(skeleton.joints.map((j, i) => [j.id, i]));
       skeleton.joints.forEach((joint, i) => {
         const parent = ids.get(joint.parent);
-        if (parent !== undefined && (body.poses[i].flags & 2) && (body.poses[parent].flags & 2)) {
+        if (parent !== undefined && (displayFlags(body.poses[i]) & 2) && (displayFlags(body.poses[parent]) & 2)) {
           lines.push(...body.poses[i].position, ...body.poses[parent].position);
           const tracking = [body.poses[i].tracked, body.poses[parent].tracked];
           const tracked = tracking.includes(false) ? false : tracking.every(t => t === true) ? true : undefined;
-          const color = jointColor(tracked, late);
+          const color = jointColor(tracked, [body.poses[i], body.poses[parent]].some(p => p.stale || !(p.flags & 2)));
           color.toArray(colors, colors.length); color.toArray(colors, colors.length);
         }
       });
@@ -262,7 +262,7 @@ export class SpatialView {
     this.jointPositions.needsUpdate = true;
     this.jointColors.array.set(colors); this.jointColors.needsUpdate = true;
     this.joints.geometry.setDrawRange(0, lines.length / 3);
-    const frameLevel = body?.active && body.poses.some(p => p.flags & 2) ? 3
+    const frameLevel = body?.active && body.poses.some(p => displayFlags(p) & 2) ? 3
       : sample?.poses.some(p => p.flags & 2) ? 2 : count ? 1 : 0;
     if (!frameLevel) this.framed = 0;
     // Frame newly available tracking once; leave subsequent orbit/pan under user control.

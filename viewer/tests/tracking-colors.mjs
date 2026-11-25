@@ -19,7 +19,7 @@ export async function checkTrackingColors(page, output) {
     const colors = object => Array.from({ length: object.geometry.drawRange.count }, (_, i) => new Color().fromBufferAttribute(object.geometry.getAttribute("color"), i).getHexString());
     const body = { active: true, poses: [true, false, undefined, false, true].map((tracked, i) => ({ position: [i * .1, 1, 0], orientation: [0, 0, 0, 1], flags: i === 3 ? 1 : i === 4 ? 2 : 3, active: true, tracked })) };
     const skeleton = { joints: body.poses.map((_, id) => ({ id, parent: id ? id - 1 : -1 })) };
-    const apply = (late, frame = body, hierarchy = skeleton) => { view.update(null, [], late, frame, hierarchy); view.renderFrame(); };
+    const apply = (late, frame = body, hierarchy = skeleton) => { view.update(null, [], { ...frame, poses: frame.poses.map(p => ({ ...p, stale: late })) }, hierarchy); view.renderFrame(); };
     try {
       apply(false);
       const normal = { points: colors(view.bodyPoints), lines: colors(view.joints) };
@@ -56,10 +56,10 @@ export async function checkTrackingColors(page, output) {
     });
   });
   try {
-    await page.waitForFunction(() => window.trackingScene.latest[3]?.poses.some(p => p.tracked === false));
+    await page.waitForFunction(() => window.trackingScene.latest[2]?.poses.some(p => p.tracked === false));
     await page.locator("#poses").screenshot({ path: output + "tracking-colors.png" });
   } finally { await page.evaluate(() => { window.restoreTrackingColors(); delete window.restoreTrackingColors; }); }
-  await page.waitForFunction(() => window.trackingScene.latest[3]?.poses.every(p => p.tracked === true));
+  await page.waitForFunction(() => window.trackingScene.latest[2]?.poses.every(p => p.tracked === true));
 }
 
 async function checkStandalonePoses(page) {

@@ -67,8 +67,11 @@ test("tracking loss is distinct from unselected tracking samples and never chang
     assert.equal(joint.tracked, expected);
     assert.equal(joint.flags & 3, 3);
   }
-  publish(s, 1, timestamp++, [pose, false, true, true, true]);
-  assert.equal(spatialFrames(s, 101).body.active, false, "Tracked flags cannot make an invalid position visible");
+  publish(s, 1, timestamp++, [[99, 99, 99, 0, 0, 0, 1], false, true, true, true]);
+  const held = spatialFrames(s, 101).body.poses[0];
+  assert.deepEqual(held.position, [0, 1, 0], "The marker holds the last valid position");
+  assert.equal(held.flags & 2, 0, "The held position remains invalid");
+  assert.equal(held.displayFlags, 3);
   publish(s, 1, timestamp++, [pose, true, false, true, true]);
   assert.equal(spatialFrames(s, 101).body.poses[0].flags & 3, 2, "Orientation validity stays independent");
   replaceBundles(s, 1, [s.active.get(1)!.request.bundles[0].slice(0, 3)]);
@@ -83,7 +86,7 @@ test("advertised hierarchy composes parent poses and honors component validity",
   const p = view.body.poses[1].position; [1,3,3].forEach((n,i)=>assert.ok(Math.abs(n-p[i])<1e-6));
   s.active.get(0)!.packet!.bundles[0]![2]=false;
   const invalid = spatialFrames(s,101); assert.equal(invalid.body.poses[0].flags & 2,0); assert.equal(invalid.body.poses[1].flags,0);
-  assert.equal(spatialFrames(s,1000).body.active,false);
+  assert.ok(spatialFrames(s,1000).body.poses.every(p => p.stale));
 });
 test("rest poses are reconstructed only when group revisions agree modulo counter width", () => {
   const s = setup(), rest = spatialFrames(s,101,true); assert.equal(rest.body.active,true);
@@ -151,7 +154,7 @@ test("repeated scheduled acquisitions count packets without keeping frozen poses
   const packets=sub.packets;
   for (let now=200;now<=1000;now+=100) publish(s,0,timestamp,values,now);
   assert.equal(sub.packets,packets+9);assert.equal(sub.arrivedAt,1000);
-  assert.equal(staleBundle(sub,0,1001),true);assert.equal(spatialFrames(s,1001).body.active,false);
+  assert.equal(staleBundle(sub,0,1001),true);assert.ok(spatialFrames(s,1001).body.poses.every(p => p.stale));
   assert.equal(spatialFrames(s,1001,true).body.active,true,"Changed-value rest remains available");
   publish(s,0,timestamp+1n,values,1002);assert.equal(staleBundle(sub,0,1003),false);
 });
@@ -203,14 +206,20 @@ test("body mesh maps advertised Meta identities and resolves independent rest/li
   [1, 3, 3].forEach((n, i) => assert.ok(Math.abs(mesh.sample.poses[0].position[i] - n) < 1e-6));
   const rest = spatialFrames(s, 101, true).bodyMesh!;
   assert.deepEqual(rest.sample.poses, rest.skeleton.joints.map(j => j.rest));
-  assert.equal(spatialFrames(s, 1000).bodyMesh, undefined, "Stale live acquisitions cannot retain skin");
+  assert.ok(spatialFrames(s, 1000).bodyMesh!.sample.poses.every(p => p.stale), "Stalled body acquisitions remain visible with stale quality");
   assert.ok(spatialFrames(s, 1000, true).bodyMesh, "Reliable rest definitions remain available");
   assert.equal(spatialFrames(setup(), 101).bodyMesh, undefined, "An arbitrary skeleton is not a Meta body");
 });
-test("body mesh requires current rest calibration and rejects mixed or ambiguous frames", () => {
+test("body mesh follows new live joints while awaiting an updated compatible calibration", () => {
   const s = metaSetup();
-  publish(s, 0, 3n, [...s.active.get(0)!.packet!.bundles[0]!.slice(0, -1), 2], 200);
-  assert.equal(spatialFrames(s, 201).bodyMesh, undefined, "Revision mismatch hides the live mesh as well as the rest view");
+  const first = spatialFrames(s, 101).bodyMesh!;
+  const values = s.active.get(0)!.packet!.bundles[0]!.slice(0, -1);
+  values[0] = [4, 5, 6, 0, 0, 0, 1];
+  publish(s, 0, 3n, [...values, 2], 200);
+  const moving = spatialFrames(s, 201).bodyMesh!;
+  assert.deepEqual(moving.sample.poses[1].position, [4, 5, 6]);
+  assert.deepEqual(moving.skeleton, first.skeleton);
+  assert.equal(moving.sample.poses[1].stale, false, "Pending calibration leaves current pose quality intact");
   assert.equal(spatialFrames(s, 201).body.active, true, "Current live joint overlay remains usable");
   publish(s, 1, 4n, [...s.active.get(1)!.packet!.bundles[1]!.slice(0, -1), 258], 202);
   assert.ok(spatialFrames(s, 203).bodyMesh);
@@ -226,7 +235,7 @@ test("body mesh requires current rest calibration and rejects mixed or ambiguous
   assert.equal(spatialFrames(duplicate, 101).bodyMesh, undefined, "Never merge separate skeletons onto one skin");
 });
 
-test("live skin requires positive revision agreement in both directions and after counter wrap", () => {
+test("live skin accepts an earlier calibration and checks newer calibrations across counter wrap", () => {
   const s = metaSetup(), live = s.active.get(0)!.packet!.bundles[0]!.slice(0, -1);
   const rest = s.active.get(1)!.packet!.bundles[1]!.slice(0, -1);
   publish(s, 1, 3n, [...rest, 258], 200);
@@ -236,7 +245,7 @@ test("live skin requires positive revision agreement in both directions and afte
   publish(s, 0, 4n, [...live, 2], 202);
   assert.ok(spatialFrames(s, 203).bodyMesh, "Matching new live acquisition restores skin");
   publish(s, 0, 5n, [...live, 3], 204);
-  assert.equal(spatialFrames(s, 205).bodyMesh, undefined, "New live cannot use older rest either");
+  assert.ok(spatialFrames(s, 205).bodyMesh, "New live poses can use the previous rest calibration");
   publish(s, 1, 6n, [...rest, 259], 206);
   assert.ok(spatialFrames(s, 207).bodyMesh);
   publish(s, 1, 7n, [...rest, 511], 208);

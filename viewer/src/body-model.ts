@@ -2,13 +2,14 @@ import { Bone, Matrix4, Quaternion, SkinnedMesh, Vector3 } from "three";
 import type { Object3D } from "three";
 
 // Renderer inputs contain geometry and runtime validity, without wire metadata.
-export type Pose = { position: number[]; orientation: number[]; flags: number; active: boolean | null; tracked?: boolean };
+export type Pose = { position: number[]; orientation: number[]; flags: number; displayFlags?: number; stale?: boolean; active: boolean | null; tracked?: boolean };
 export type PoseFrame = { poses: Pose[]; active?: boolean };
 export type JointHierarchy = { joints: { id: number; parent: number }[] };
 export type Skeleton = { joints: { id: number; parent: number; rest: Pose }[] };
 export type BodyMeshFrame = { sample: PoseFrame; skeleton: Skeleton };
 
-const valid = (pose: Pose | undefined): pose is Pose => !!pose && pose.active !== false && (pose.flags & 3) === 3;
+export const displayFlags = (pose: Pose) => pose.displayFlags ?? pose.flags;
+const valid = (pose: Pose | undefined): pose is Pose => !!pose && pose.active !== false && (displayFlags(pose) & 3) === 3;
 
 export class BodyModel {
   private bones: { bone: Bone; id?: number; bind: Matrix4; rotation: Quaternion; scale: Vector3; child?: number; direction?: Vector3 }[] = [];
@@ -44,7 +45,7 @@ export class BodyModel {
     });
   }
 
-  update(sample: PoseFrame | null, skeleton?: Skeleton) {
+  update(sample: PoseFrame | null, skeleton?: Skeleton, colorSurface?: (mesh: SkinnedMesh, state?: "late" | "untracked") => void) {
     this.root.visible = !!sample?.active && !!skeleton;
     if (!this.root.visible || !sample || !skeleton) return;
     // Layouts can be reordered by capability discovery. Cache only the mapping,
@@ -78,13 +79,18 @@ export class BodyModel {
       bone.updateWorldMatrix(false, false);
     }
     for (const mesh of this.meshes) {
+      let degraded: "late" | "untracked" | undefined;
       mesh.visible = (mesh.userData.xrJoints as number[]).every(id => {
         const i = index.get(id);
         if (i === undefined || !valid(sample.poses[i]) || !valid(skeleton.joints[i].rest)) return false;
+        const pose = sample.poses[i];
+        if (pose.stale || (pose.flags & 3) !== 3) degraded = "late";
+        else if (!degraded && pose.tracked === false) degraded = "untracked";
         // Direction alignment also depends on the advertised child's rest pose.
         const childId = this.children.get(id), child = childId === undefined ? undefined : index.get(childId);
         return childId === undefined || (child !== undefined && valid(skeleton.joints[child].rest));
       });
+      if (mesh.visible) colorSurface?.(mesh, degraded);
     }
     this.root.visible = this.meshes.some(mesh => mesh.visible);
     this.root.updateMatrixWorld(true);

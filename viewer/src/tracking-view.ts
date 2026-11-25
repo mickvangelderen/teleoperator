@@ -1,6 +1,7 @@
 import { stalledAcquisition } from "./delivery-health";
 import { controlReading, descriptorIndices } from "./control-reading";
 import { Quaternion, Vector3 } from "three";
+import { displayFlags } from "./body-model";
 import type { Pose, PoseFrame, JointHierarchy, BodyMeshFrame } from "./body-model";
 import type { Session, Subscription } from "./session";
 import { selectedBundle } from "./session";
@@ -13,7 +14,6 @@ export const trackingQuality = {
   unknown: { color: "#78847d", label: "Tracking unknown" },
   late: { color: "#c44235", label: "Invalid or stale" },
 };
-
 // Viewer conventions for the two operators that advertise a normalized gripper input.
 export const gripperTriggers = new Map([
   ["/phone/input/grip/pose", "/phone/input/trigger/value"],
@@ -66,6 +66,10 @@ export type StandalonePose = Pose & {
 };
 // Standalone display references follow the selected acquisition even when another view is open.
 const lastStandalone = new WeakMap<Session, Map<number, StandalonePose>>();
+// Retain only usable components in their published coordinate frame. A replacement
+// subscription or a changed reference/skeleton revision starts new display history.
+type JointHistory = { space: number; revision?: bigint; position?: number[]; orientation?: number[] };
+const lastJoints = new WeakMap<Subscription, Map<number, JointHistory>>();
 type LocatedPose = { pose: Pose; space: number; positionTracked?: boolean; orientationTracked?: boolean };
 const meshMappings = new WeakMap<Capabilities, (number[] | undefined)[]>();
 function bodyJointMappings(c: Capabilities) {
@@ -111,17 +115,20 @@ export function spatialFrames(session: Session | undefined, now: number, rest = 
   const mappings = c ? bodyJointMappings(c) : [];
   const revisions = [...current].flatMap(([index, sample]) => {
     const d = c!.descriptors[index];
-    if (d.kind !== 11 || d.revision_of == null || sample.stale || !sample.packet || (typeof sample.value !== "number" && typeof sample.value !== "bigint")) return [];
+    if (d.kind !== 11 || d.revision_of == null || !sample.packet || (typeof sample.value !== "number" && typeof sample.value !== "bigint")) return [];
     const format = bindings(sample.subscription.request)[sample.selection].format;
-    return [{ group: d.group, target: d.revision_of, timestamp: sample.packet.timestamp, value: BigInt(sample.value), bits: 8 * width(format) }];
+    return [{ group: d.group, target: d.revision_of, stale: sample.stale, timestamp: sample.packet.timestamp, value: BigInt(sample.value), bits: 8 * width(format) }];
   });
-  const matchingRevision = (live: number, definition: number) => {
+  const usableCalibration = (live: number, definition: number) => {
     const liveSample = current.get(live), restSample = current.get(definition);
-    if (!liveSample?.packet || liveSample.stale || !restSample?.packet || restSample.stale) return false;
+    if (!liveSample?.packet || !restSample?.packet || restSample.stale) return false;
     const target = c!.descriptors[definition].group;
     const a = revisions.find(r => r.group === c!.descriptors[live].group && r.target === target && r.timestamp === liveSample.packet!.timestamp);
     const b = revisions.find(r => r.group === target && r.target === target && r.timestamp === restSample.packet!.timestamp);
-    return !!a && !!b && BigInt.asUintN(Math.min(a.bits, b.bits), a.value) === BigInt.asUintN(Math.min(a.bits, b.bits), b.value);
+    if (!a || !b || (a.stale && !liveSample.stale) || b.stale) return false;
+    // The reliable definition may be a calibration update behind the live joints.
+    // Use the measured poses with that earlier calibration until its replacement arrives.
+    return a.timestamp > b.timestamp || BigInt.asUintN(Math.min(a.bits, b.bits), a.value) === BigInt.asUintN(Math.min(a.bits, b.bits), b.value);
   };
   const outdated = new Set<number>();
   if (c) {
@@ -139,10 +146,10 @@ export function spatialFrames(session: Session | undefined, now: number, rest = 
       }
     }
   }
-  const located = (index: number, includeStale = false): LocatedPose | undefined => {
+  const located = (index: number, includeStale = false, allowOlderRest = false): LocatedPose | undefined => {
     const d = c!.descriptors[index], sample = current.get(index);
     const value = includeStale ? sample?.value : read(index);
-    if (!sample || !Array.isArray(value) || outdated.has(d.group)) return;
+    if (!sample || !Array.isArray(value) || (!allowOlderRest && outdated.has(d.group))) return;
     const quality = (index: number | null | undefined) => {
       const companion = index == null ? undefined : current.get(index);
       if (!companion || companion.packet?.timestamp !== sample.packet?.timestamp ||
@@ -160,7 +167,28 @@ export function spatialFrames(session: Session | undefined, now: number, rest = 
   };
   const skeletonSamples = new Set<number>();
   c?.skeletons.forEach((skeleton, skeletonIndex) => {
-    const resolver = (rest: boolean) => {
+    const liveJoint = (index: number, definition: number) => {
+      const result = located(index, true), sample = current.get(index);
+      if (!result || !sample) return;
+      const { pose, space } = result;
+      let joints = lastJoints.get(sample.subscription);
+      if (!joints) lastJoints.set(sample.subscription, joints = new Map());
+      const revision = session!.revisions.get(c.descriptors[definition].group)?.changedAt;
+      let last = joints.get(index);
+      if (!last || last.space !== space || last.revision !== revision) {
+        joints.set(index, last = { space, revision });
+      }
+      if (pose.flags & 2) last.position = pose.position;
+      if (pose.flags & 1) last.orientation = pose.orientation;
+      // Keep measured flags intact. Rendering may hold a previously valid component.
+      pose.position = last.position ?? pose.position;
+      pose.orientation = last.orientation ?? pose.orientation;
+      pose.displayFlags = (last.position ? 2 : 0) | (last.orientation ? 1 : 0);
+      pose.active = pose.displayFlags !== 0;
+      pose.stale = sample.stale || lateGenerations.has(sample.subscription.generation);
+      return result;
+    };
+    const resolver = (useRest: boolean) => {
       const resolved = new Map<number, LocatedPose | undefined>();
       const resolve = (start: number): LocatedPose | undefined => {
         const path: { index: number; result: LocatedPose }[] = [], visiting = new Set<number>();
@@ -168,24 +196,28 @@ export function spatialFrames(session: Session | undefined, now: number, rest = 
         while (!resolved.has(i)) {
           if (visiting.has(i)) { resolved.set(i, undefined); break; }
           visiting.add(i);
-          const joint = skeleton.joints[i], result = located(rest ? joint.rest_pose_sample : joint.pose_sample);
+          const joint = skeleton.joints[i];
+          const result = useRest ? located(joint.rest_pose_sample, false, !rest) : liveJoint(joint.pose_sample, joint.rest_pose_sample);
           if (!result || result.space !== 5) { resolved.set(i, result); break; }
           if (joint.parent === i) {
             // A self-relative root anchors a rest skeleton only in its own frame.
             const p = result.pose;
             const identity = p.position.every(n => Math.abs(n) < 1e-6) && p.orientation.slice(0, 3).every(n => Math.abs(n) < 1e-6);
-            resolved.set(i, rest && identity ? { pose: p, space: -skeletonIndex - 1 } : undefined); break;
+            resolved.set(i, useRest && identity ? { pose: p, space: -skeletonIndex - 1 } : undefined); break;
           }
           path.push({ index: i, result }); i = joint.parent;
         }
         for (const { index, result } of path.reverse()) {
           const parent = resolved.get(skeleton.joints[index].parent);
-          if (!parent || (parent.pose.flags & 3) !== 3) resolved.set(index, undefined);
+          if (!parent || (displayFlags(parent.pose) & 3) !== 3) resolved.set(index, undefined);
           else {
             const rotation = new Quaternion().fromArray(parent.pose.orientation);
             const position = new Vector3().fromArray(result.pose.position).applyQuaternion(rotation).add(new Vector3().fromArray(parent.pose.position));
             const orientation = rotation.multiply(new Quaternion().fromArray(result.pose.orientation));
-            resolved.set(index, { pose: { ...result.pose, position: position.toArray(), orientation: orientation.toArray() }, space: parent.space });
+            const validParent = (parent.pose.flags & 3) === 3;
+            resolved.set(index, { pose: { ...result.pose, displayFlags: displayFlags(result.pose),
+              flags: validParent ? result.pose.flags : 0, stale: parent.pose.stale || result.pose.stale,
+              position: position.toArray(), orientation: orientation.toArray() }, space: parent.space });
           }
         }
         return resolved.get(start);
@@ -199,7 +231,7 @@ export function spatialFrames(session: Session | undefined, now: number, rest = 
       const result = resolve(i);
       body.poses.push(result?.pose ?? missingPose());
       hierarchy.joints.push({ id: offset + i, parent: joint.parent === i ? -1 : offset + joint.parent });
-      if (result && result.pose.flags & 2) { spaces.add(result.space); body.active = true; }
+      if (result && displayFlags(result.pose) & 2) { spaces.add(result.space); body.active = true; }
     });
     const ids = mappings[skeletonIndex];
     if (ids) {
@@ -209,16 +241,13 @@ export function spatialFrames(session: Session | undefined, now: number, rest = 
         if (left >= 0 && right >= 0) {
           const leftIndex = skeleton.joints[left].pose_sample, rightIndex = skeleton.joints[right].pose_sample;
           const a = current.get(leftIndex)?.packet, b = current.get(rightIndex)?.packet;
-          if (a && b && c.descriptors[leftIndex].group === c.descriptors[rightIndex].group &&
+          if (a && b && !current.get(leftIndex)?.stale && !current.get(rightIndex)?.stale && c.descriptors[leftIndex].group === c.descriptors[rightIndex].group &&
               a.timestamp === b.timestamp && a.predictedFor === b.predictedFor) {
             toBody = bodyReference(resolve(left), resolve(right));
           }
         }
       }
-      // Live skinning combines two acquisitions. Positive agreement is required
-      // in both directions, even when the newer rest snapshot is already known.
-      // A standalone rest view does not combine live data and needs no live revision.
-      if (!rest && !skeleton.joints.every(j => matchingRevision(j.pose_sample, j.rest_pose_sample))) return;
+      if (!rest && !skeleton.joints.every(j => usableCalibration(j.pose_sample, j.rest_pose_sample))) return;
       const resolveRest = rest ? resolve : resolver(true), restSpaces = new Set<number>();
       const joints = skeleton.joints.map((joint, i) => {
         const result = resolveRest(i);
@@ -272,7 +301,7 @@ export function spatialFrames(session: Session | undefined, now: number, rest = 
     return typeof value === "number" ? [value] : [];
   });
   const confidence = confidences.length ? Math.min(...confidences) : undefined;
-  const trackedJoints = body.poses.filter(p => (p.flags & 14) === 14).length;
+  const trackedJoints = body.poses.filter(p => !p.stale && (p.flags & 14) === 14).length;
   const mixedSpaces = spaces.size > 1;
   if (mixedSpaces) { poses.length = 0; sources.length = 0; body.active = false; }
   const needsBodyReference = bodyFacing && !rest;

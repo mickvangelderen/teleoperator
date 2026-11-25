@@ -43,7 +43,7 @@ try {
       joints: v.surface.dataset.bodyJoints, lines: v.joints.geometry.drawRange.count,
       overlay: { points: v.bodyPoints.visible, lines: v.joints.visible },
       devices: [...v.poses].filter(([, o]) => o.group.visible).map(([name]) => name),
-      rest: v.latest[5]?.skeleton.joints.map(j => j.rest.position),
+      rest: v.latest[4]?.skeleton.joints.map(j => j.rest.position),
     };
   });
   const live = await inspect();
@@ -54,7 +54,7 @@ try {
   await page.locator("#poses").screenshot({ path: new URL("live-mesh-overlay.png", output).pathname });
   await page.getByLabel("Reference frame").selectOption("body");
   await page.waitForFunction(() => {
-    const sample = window.meshView.latest[5];
+    const sample = window.meshView.latest[4];
     if (!sample || !window.meshView.body.root.visible) return false;
     const pivots = [10, 15].map(id => sample.sample.poses[sample.skeleton.joints.findIndex(j => j.id === id)].position);
     return pivots[0].every((v, i) => Math.abs(v + pivots[1][i]) < 1e-5) &&
@@ -102,7 +102,7 @@ try {
     const v = window.meshView, update = v.update, previous = v.latest;
     window.restoreMeshCapture = () => { v.update = update; v.update(...previous); v.reframe(); v.renderFrame(); };
     const sample = { active: true, poses: skeleton.joints.map(j => j.rest) };
-    v.update(null, [], false, sample, skeleton, { sample, skeleton }); v.renderFrame();
+    v.update(null, [], sample, skeleton, { sample, skeleton }); v.renderFrame();
     v.setView("iso", 1); v.renderFrame();
     v.update = () => {}; // Hold the archived frame just for its screenshot.
   }, captured);
@@ -114,11 +114,11 @@ try {
     const v = window.meshView, prior = v.latest, args = [...prior];
     window.meshFrame = prior;
     try {
-      args[5] = undefined; v.update(...args); v.renderFrame();
+      args[4] = undefined; v.update(...args); v.renderFrame();
       const withoutRest = v.body.root.visible;
-      args[5] = { ...prior[5], sample: { ...prior[5].sample, poses: prior[5].sample.poses.map(p => ({ ...p, flags: 0 })) } };
+      args[4] = { ...prior[4], sample: { ...prior[4].sample, poses: prior[4].sample.poses.map(p => ({ ...p, flags: 0 })) } };
       v.update(...args); v.renderFrame(); const invalid = v.body.root.visible;
-      args[5] = prior[5]; args[2] = true; v.update(...args); v.renderFrame();
+      args[4] = { ...prior[4], sample: { ...prior[4].sample, poses: prior[4].sample.poses.map(p => ({ ...p, stale: true })) } }; v.update(...args); v.renderFrame();
       const colors = []; v.body.root.traverse(o => { if (o.isSkinnedMesh) colors.push(o.material.color.getHexString()); });
       return { withoutRest, invalid, lateColors: colors };
     } finally { v.update(...prior); v.renderFrame(); }

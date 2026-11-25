@@ -63,7 +63,7 @@ export async function checkSampleAge(page, output) {
   });
   try {
     await page.waitForFunction(() => document.querySelector("#age-metric").dataset.status === "Late");
-    await page.waitForFunction(() => window.trackingScene.latest[2] === true);
+    await page.waitForFunction(() => window.trackingScene.latest[2]?.poses.some(p => p.stale));
     const scene = await page.evaluate(async () => {
       const Color = window.trackingScene.bodyPoints.material.color.constructor;
       const view = window.trackingScene;
@@ -91,7 +91,7 @@ export async function checkSampleAge(page, output) {
     await page.locator("#continuous-render").uncheck();
     await page.waitForFunction(() => document.querySelector("#frame-rate").textContent === "0 fps");
     await page.locator("#skeleton-view").selectOption("rest");
-    await page.waitForFunction(() => window.trackingScene.latest[2] === false && window.trackingScene.bodyPoints.geometry.drawRange.count === 70);
+    await page.waitForFunction(() => window.trackingScene.latest[2]?.poses.every(p => !p.stale) && window.trackingScene.bodyPoints.geometry.drawRange.count === 70);
     const rest = await page.evaluate(async () => {
       const Color = window.trackingScene.bodyPoints.material.color.constructor;
       return new Color().fromBufferAttribute(window.trackingScene.bodyPoints.geometry.getAttribute("color"), 0).getHexString();
