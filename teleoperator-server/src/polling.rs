@@ -79,12 +79,33 @@ impl PollingConnection {
     }
 }
 
+/// Late transport feedback may refine an older pass. Keep chronological order
+/// and count a single wake only once, regardless of how many subscriptions missed.
+#[derive(Default)]
+struct PassWindow(BTreeMap<u64, bool>);
+impl PassWindow {
+    fn observe(&mut self, pass: u64, missed: bool) -> bool {
+        *self.0.entry(pass).or_default() |= missed;
+        if self.0.len() > 12 {
+            self.0.pop_first();
+        }
+        missed && self.0.values().filter(|m| **m).count() >= 8
+    }
+}
+
+struct Member {
+    connection: PollingConnection,
+    publication: Weak<Mutex<PublicationState>>,
+    registered_after: u64,
+    outcomes: PassWindow,
+}
+
 #[derive(Default)]
 struct Overload {
     epoch: u64,
     next_pass: u64,
-    outcomes: BTreeMap<u64, bool>,
-    members: BTreeMap<u64, (PollingConnection, Weak<Mutex<PublicationState>>)>,
+    outcomes: PassWindow,
+    members: BTreeMap<u64, Member>,
 }
 
 impl Overload {
@@ -96,40 +117,52 @@ impl Overload {
         self.next_pass
     }
 
-    // Eight of the last twelve observed passes must miss. A single delayed
-    // wake cannot evict a connection merely because it affected many streams.
-    fn observation(&mut self, source: &PollingConnection, epoch: u64, pass: u64, missed: bool) {
-        let mut domain = source.0.domain.0.lock().unwrap();
-        if domain.draining.is_some() || domain.epoch != epoch || source.ending() {
+    // Sustained misses can be distributed across a loop or concentrated on one
+    // subscription. A cheap stream on a different phase must not hide starvation.
+    fn observation(&mut self, key: u64, epoch: u64, pass: u64, missed: bool) {
+        let Some(member) = self.members.get(&key) else {
+            return;
+        };
+        if member.connection.ending() || pass <= member.registered_after {
+            return;
+        }
+        let owner = member.connection.0.domain.clone();
+        let mut domain = owner.0.lock().unwrap();
+        if domain.draining.is_some() || domain.epoch != epoch {
             return;
         }
         if self.epoch != epoch {
             self.epoch = epoch;
-            self.outcomes.clear();
+            self.outcomes = PassWindow::default();
+            for member in self.members.values_mut() {
+                member.outcomes = PassWindow::default();
+            }
         }
-        *self.outcomes.entry(pass).or_default() |= missed;
-        if self.outcomes.len() > 12 {
-            self.outcomes.pop_first();
-        }
-        if self.outcomes.values().filter(|m| **m).count() < 8 {
+        let loop_overloaded = self.outcomes.observe(pass, missed);
+        let member_overloaded = self
+            .members
+            .get_mut(&key)
+            .unwrap()
+            .outcomes
+            .observe(pass, missed);
+        if !loop_overloaded && !member_overloaded {
             return;
         }
         let victim = self
             .members
             .values()
-            .filter(|(conn, state)| {
-                !conn.ending()
-                    && state.upgrade().is_some_and(|p| {
+            .filter(|member| {
+                !member.connection.ending()
+                    && member.publication.upgrade().is_some_and(|p| {
                         let p = p.lock().unwrap();
                         !p.retired && p.error.is_none()
                     })
             })
-            .map(|(conn, _)| conn)
+            .map(|member| &member.connection)
             .max_by_key(|conn| conn.0.order);
         if let Some(victim) = victim {
             victim.0.ending.store(true, Ordering::Release);
             domain.draining = Some(victim.0.order);
-            self.outcomes.clear();
             drop(domain);
             (victim.0.at_capacity)();
         }
@@ -204,6 +237,7 @@ impl PollQuery {
 
 #[derive(Clone)]
 pub(crate) struct PollDelivery {
+    key: u64,
     pass: u64,
     connection: PollingConnection,
     queue: usize,
@@ -228,16 +262,16 @@ impl PollDelivery {
                 .unwrap()
                 .observe(delay);
         }
-        // Acquisitions already past the slot counted at completion. For the rest,
-        // a missed publication counts only if polling also missed its own deadline.
-        if self.acquired_at <= self.slot {
-            let missed = now > self.slot && self.acquired_at as i128 > self.deadline;
-            self.overload.lock().unwrap().observation(
-                &self.connection,
-                self.epoch,
-                self.pass,
-                missed,
-            );
+        // Refine the acquisition's recorded pass only if late polling also
+        // contributed to an actual missed submission time.
+        if self.acquired_at <= self.slot
+            && self.acquired_at as i128 > self.deadline
+            && now > self.slot
+        {
+            self.overload
+                .lock()
+                .unwrap()
+                .observation(self.key, self.epoch, self.pass, true);
         }
     }
 }
@@ -255,11 +289,17 @@ impl PollingLoop {
     /// The host's key identifies one source lease (including its connection).
     pub fn insert(&mut self, key: u64, sub: &Subscription, connection: &PollingConnection) {
         sub.publication.lock().unwrap().polled = true;
-        self.overload
-            .lock()
-            .unwrap()
-            .members
-            .insert(key, (connection.clone(), Arc::downgrade(&sub.publication)));
+        let mut overload = self.overload.lock().unwrap();
+        let registered_after = overload.next_pass;
+        overload.members.insert(
+            key,
+            Member {
+                connection: connection.clone(),
+                publication: Arc::downgrade(&sub.publication),
+                registered_after,
+                outcomes: PassWindow::default(),
+            },
+        );
         self.demands.insert(
             key,
             Demand {
@@ -275,7 +315,7 @@ impl PollingLoop {
         let mut overload = self.overload.lock().unwrap();
         overload.members.remove(&key);
         if overload.members.is_empty() {
-            overload.outcomes.clear();
+            overload.outcomes = PassWindow::default();
         }
     }
 
@@ -374,14 +414,10 @@ impl PollingLoop {
                     && now as i128 + q.duration as i128 <= q.slot as i128;
                 state.advance(q.slot, now);
                 drop(state);
-                if !queue_only {
-                    self.overload.lock().unwrap().observation(
-                        &demand.connection,
-                        q.epoch,
-                        q.pass,
-                        true,
-                    );
-                }
+                self.overload
+                    .lock()
+                    .unwrap()
+                    .observation(q.key, q.epoch, q.pass, !queue_only);
                 return PollStep::Skipped;
             }
             q.started = now;
@@ -418,23 +454,12 @@ impl PollingLoop {
             demand.duration.observe(duration);
         }
         state.observe(acquisition);
-        if !state.has_values_to_send() {
-            state.ready = None;
-            let empty_slot = state.error.is_none();
-            drop(state);
-            // A deliberately silent pass also ages earlier misses out of the
-            // observation window, even though no transport submission follows.
-            if empty_slot {
-                self.overload.lock().unwrap().observation(
-                    &demand.connection,
-                    q.epoch,
-                    q.pass,
-                    false,
-                );
-            }
+        if state.error.is_some() {
             return;
         }
-        state.ready = Some(PollDelivery {
+        let publish = state.has_values_to_send();
+        state.ready = publish.then(|| PollDelivery {
+            key: q.key,
             pass: q.pass,
             connection: demand.connection.clone(),
             queue: demand.queue,
@@ -445,12 +470,14 @@ impl PollingLoop {
             acquired_at,
         });
         drop(state);
-        if acquired_at > q.slot {
-            self.overload
-                .lock()
-                .unwrap()
-                .observation(&demand.connection, q.epoch, q.pass, true);
-        }
+        // Record a completed poll even when no bytes reach the transport (empty,
+        // superseded or backpressured). Submission can refine this same pass.
+        self.overload.lock().unwrap().observation(
+            q.key,
+            q.epoch,
+            q.pass,
+            publish && acquired_at > q.slot,
+        );
     }
 }
 

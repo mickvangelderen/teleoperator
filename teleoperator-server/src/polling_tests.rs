@@ -393,3 +393,121 @@ fn signed_deadlines_preserve_order_before_the_clock_origin() {
     assert_eq!((plan.queries[0].key, plan.queries[0].deadline), (2, -98));
     assert!(matches!(poll.next(&mut plan, 0), PollStep::Skipped));
 }
+
+#[test]
+fn repeated_misses_on_one_stream_survive_interleaved_silent_polls_on_another() {
+    let evicted = Arc::new(AtomicUsize::new(0));
+    let notices = evicted.clone();
+    let domain = PollingDomain::default();
+    let poses = domain.establish(|| panic!("newer contributing connection should end"));
+    let rest = domain.establish(move || {
+        notices.fetch_add(1, Ordering::SeqCst);
+    });
+    let mut poll = PollingLoop::default();
+    let mut pose_peer = peer();
+    let mut rest_peer = peer();
+    poll.insert(
+        1,
+        &subscribe(&mut pose_peer, 1, 1, 20 * MS, 100 * MS),
+        &poses,
+    );
+    let sub = subscribe(&mut rest_peer, 1, 2, 20 * MS, 105 * MS);
+    let req = Request {
+        bundles: vec![vec![], sub.request.bundles[0].clone()],
+        ..sub.request
+    };
+    rest_peer
+        .receive(
+            Channel::Reliable,
+            &encode(&Message::Subscribe(req)),
+            105 * MS,
+        )
+        .unwrap();
+    let accepted = rest_peer.prepare(105 * MS).unwrap().unwrap();
+    rest_peer.submitted(accepted.token, true).unwrap();
+    poll.insert(2, &rest_peer.session().active[&1], &rest);
+    for n in 0..8 {
+        let mut plan = poll.plan();
+        let slot = (100 + 20 * n) * MS;
+        assert_eq!(plan.queries[0].key, 1);
+        assert!(matches!(poll.next(&mut plan, slot + 1), PollStep::Skipped));
+        if n == 7 {
+            break;
+        }
+        assert_eq!(evicted.load(Ordering::SeqCst), 0);
+        let mut plan = poll.plan();
+        let at = slot + 5 * MS;
+        let q = query(&mut poll, &mut plan, at);
+        assert_eq!(q.key, 2);
+        poll.complete(
+            q,
+            Ok(EncodedAcquisition {
+                number: at,
+                acquired_at: at,
+                predicted_for: None,
+                bundles: vec![vec![], vec![1]],
+            }),
+            at,
+        );
+        let send = rest_peer.prepare(at).unwrap();
+        if n == 0 {
+            rest_peer
+                .submitted_at(send.unwrap().token, true, at)
+                .unwrap();
+            rest_peer
+                .receive(Channel::Unreliable, &[13, 1, 0, 0, 0, 0, 0], at)
+                .unwrap();
+        } else {
+            assert!(send.is_none());
+        }
+    }
+    assert_eq!(evicted.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn timely_polls_age_out_sparse_misses_even_when_no_submit_succeeds() {
+    let conn = PollingDomain::default().establish(|| panic!("sparse misses triggered eviction"));
+    let mut poll = PollingLoop::default();
+    let mut peer = peer();
+    poll.insert(1, &subscribe(&mut peer, 1, 1, 20 * MS, 100 * MS), &conn);
+    for n in 0..180 {
+        let mut plan = poll.plan();
+        let at = plan.queries[0].slot;
+        if n % 20 == 0 {
+            assert!(matches!(poll.next(&mut plan, at + 1), PollStep::Skipped));
+        } else {
+            let q = query(&mut poll, &mut plan, at);
+            poll.complete(q, acquisition(at), at);
+            if n % 2 == 0 {
+                let send = peer.prepare(at).unwrap().unwrap();
+                peer.submitted_at(send.token, false, at).unwrap();
+            }
+            // Odd slots are superseded while the outgoing queue is still blocked.
+        }
+    }
+}
+
+#[test]
+fn a_late_handoff_counts_when_polling_also_missed_its_deadline() {
+    let evicted = Arc::new(AtomicUsize::new(0));
+    let notices = evicted.clone();
+    let conn = PollingDomain::default().establish(move || {
+        notices.fetch_add(1, Ordering::SeqCst);
+    });
+    let mut poll = PollingLoop::default();
+    let mut peer = peer();
+    poll.insert(1, &subscribe(&mut peer, 1, 1, 20 * MS, 100 * MS), &conn);
+    conn.0.queues[0].lock().unwrap().observe(MS);
+    for _ in 0..8 {
+        let mut plan = poll.plan();
+        let start = plan.queries[0].start as u64;
+        let slot = plan.queries[0].slot;
+        let q = query(&mut poll, &mut plan, start);
+        let at = slot - MS / 2;
+        poll.complete(q, acquisition(at), at);
+        assert_eq!(evicted.load(Ordering::SeqCst), 0);
+        let send = peer.prepare(at).unwrap().unwrap();
+        peer.submitted_at(send.token, true, at + MS).unwrap();
+    }
+    assert_eq!(evicted.load(Ordering::SeqCst), 1);
+}
