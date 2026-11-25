@@ -47,7 +47,7 @@ test("without a planned compute deadline, the first frame at or after publicatio
   assert.deepEqual(frame(75, 63), { missed: 1, expected: 3 });
 });
 
-test("a rolling minute expires by compute time and observation restarts when clock, phase or delivery lead changes", () => {
+test("a rolling minute expires by compute time across pauses and schedule changes", () => {
   const window = new SampleMissWindow(), schedule = timing(50);
   const frame = (time: number, slot?: number, lead = 0n) => window.update(time, ms(1000 + time), schedule, lead,
     slot === undefined ? undefined : ms(1000 + slot));
@@ -60,4 +60,44 @@ test("a rolling minute expires by compute time and observation restarts when clo
   assert.deepEqual(frame(60_064, undefined, ms(5)), { missed: 1, expected: 1 });
   window.pause();
   assert.deepEqual(frame(60_104), { missed: 1, expected: 1 });
+});
+
+test("the next real frame finalizes a pending miss under the schedule used at compute", () => {
+  const original = timing(100, ms(1)), lead = ms(4);
+  for (const [schedule, nextLead] of [
+    [original, lead],                         // Uninterrupted baseline.
+    [timing(100, ms(7)), lead],                // Phase only.
+    [original, ms(19)],                        // Lead makes the new cutoff go backwards.
+    [timing(50, ms(7)), ms(19)],               // Interval, phase and lead.
+    [timing(50, ms(7)), undefined],            // Switch to manual observation.
+  ] as const) {
+    for (const onTime of [false, true]) {
+      const w = new SampleMissWindow(), expected = { expected: 1, missed: onTime ? 0 : 1 };
+      w.update(95.1, ms(95.1), original, lead);
+      w.update(105.1, ms(105.1), original, lead, ms(onTime ? 101 : 91)); // Slot 101 was due at 105.
+      assert.deepEqual(w.update(114.9, ms(114.9), schedule, nextLead, ms(111)), expected);
+      assert.deepEqual(w.update(114.9, ms(114.9), schedule, nextLead, ms(111)), expected);
+    }
+  }
+});
+
+test("a longer lead cannot count the same publication twice across a retime", () => {
+  const w = new SampleMissWindow(), schedule = timing(100);
+  const frame = (at: number, lead: number, available: number) =>
+    w.update(at, ms(at), schedule, ms(lead), ms(available));
+  frame(95, 5, 90);
+  frame(105, 5, 90); // Slot 100 missed at compute 105.
+  assert.deepEqual(frame(115, 15, 100), { expected: 1, missed: 1 });
+  assert.deepEqual(frame(125, 15, 110), { expected: 1, missed: 1 }, "Moving slot 100 to compute 115 cannot score it again");
+  assert.deepEqual(frame(135, 15, 120), { expected: 2, missed: 1 }, "The next distinct slot still counts");
+});
+
+test("a retime between 50 Hz updates skips the intentional 100 Hz reuse", () => {
+  const w = new SampleMissWindow(), slow = timing(50);
+  w.update(95, ms(95), slow, ms(5), ms(80));
+  w.update(105, ms(105), slow, ms(5), ms(100)); // Due and available.
+  assert.deepEqual(w.update(115, ms(115), slow, ms(5), ms(100)), { expected: 1, missed: 0 });
+  const next = timing(50, ms(18)); // Slot 118 due at 125 under the new schedule.
+  assert.deepEqual(w.update(125, ms(125), next, ms(7), ms(100)), { expected: 1, missed: 0 });
+  assert.deepEqual(w.update(135, ms(135), next, ms(7), ms(118)), { expected: 2, missed: 1 });
 });
