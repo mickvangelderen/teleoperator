@@ -23,7 +23,8 @@ function forwardPercentile(sub: Subscription, now: number, clock: ClockEstimate,
   }
   if (firstDelivery.size < 8) return;
   const delays = [...firstDelivery.values()].sort((a, b) => a - b);
-  return delays[Math.floor((delays.length - 1) * 0.9)];
+  // Cover the slower ordinary deliveries while always discarding the single slowest receipt.
+  return delays[Math.floor((delays.length - 1) * 0.95)];
 }
 
 // Browser frame callbacks estimate consumption opportunities, not physical scanout.

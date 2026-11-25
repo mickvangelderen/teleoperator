@@ -203,4 +203,15 @@ test("delivery timing uses distinct continuous acquisitions independently of rep
   assert.equal(estimate().computeLeadNs - baseline.computeLeadNs, ns(10), "One period bounds the variation margin");
   session.changeSchedule(1, nextGrid, now);
   assert.equal(sub.computeLeadNs, undefined, "A manual schedule has no browser compute plan");
+
+  // Six slower ordinary packets in a hundred merit a longer lead. A single
+  // delayed packet in the same window must not determine the schedule.
+  const steady = new PublicationTiming(), later = frames(steady, 4000, 10);
+  slot = 3000 + Number(nextGrid.phase) / 1e6;
+  for (let i = 0; i < 93; i++) publish(2, null);
+  for (let i = 0; i < 6; i++) publish(6, null);
+  publish(35, null);
+  for (let i = 0; i < 8; i++) steady.received(0.3, later);
+  const next = steady.schedule(request, later, 0, { ...clock, at: later }, 2, 100, sub)!;
+  assert.equal(next.computeLeadNs - baseline.computeLeadNs, ns(4));
 });
