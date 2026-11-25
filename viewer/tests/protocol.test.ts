@@ -259,7 +259,7 @@ test("wrong direction/phase, invalid capabilities and invalid selections are rej
   for(const r of [{...request,interval:0n},{...request,bundles:[]},{...request,bundles:[[],[]]},{...request,bundles:[[{descriptor:0,format:1,space:2}]]}]) assert.throws(()=>validateRequest(c,r));
   for (const r of [{...request,...timing(201)}, {...request,bundles:[[]]}, {...request,bundles:[[request.bundles[0][0],request.bundles[0][0]]]}]) assert.doesNotThrow(()=>validateRequest(c,r));
 });
-test("pose tolerance, nonfinite values and zero rotations; individual joints disappear when stale or ended", () => {
+test("pose validation and joint display across stale and ended subscriptions", () => {
   for (const format of [10,11]) {
     const caps: Capabilities={ skeletons: [], groups:[60],descriptors:[{id:"/body/FB/7",name:"Head joint",description:"",group:0,kind:10,formats:[format],spaces:[2]}]};
     caps.skeletons = [{joints:[{parent:0,pose_sample:0,rest_pose_sample:0}]}];
@@ -274,7 +274,10 @@ test("pose tolerance, nonfinite values and zero rotations; individual joints dis
     set(6,1);set(0,NaN); assert.throws(()=>decodeTracking(bytes,caps,r));set(0,1);
     const s=new Session();s.receive({tag:2,version:1});s.receive({tag:3,capabilities:caps});s.request(r);s.receive({tag:5,id:1});s.tracking(bytes,100);
     const view=spatialFrames(s,101);assert.equal(view.body.active,true);assert.equal(view.body.poses.filter(p=>p.flags===3).length,1);assert.deepEqual(view.body.poses[0].position,[1,2,3]);
-    assert.equal(spatialFrames(s,1000).body.active,false);
+    const held = spatialFrames(s,1000).body;
+    assert.equal(held.active,true);
+    assert.equal(held.poses[0].stale,true);
+    assert.deepEqual(held.poses[0].position,[1,2,3]);
     s.receive({tag:8,id:1,reason:"Source lost"});assert.equal(spatialFrames(s,1101).body.active,false);
   }
 });

@@ -116,7 +116,7 @@ try {
     try {
       args[4] = undefined; v.update(...args); v.renderFrame();
       const withoutRest = v.body.root.visible;
-      args[4] = { ...prior[4], sample: { ...prior[4].sample, poses: prior[4].sample.poses.map(p => ({ ...p, flags: 0 })) } };
+      args[4] = { ...prior[4], sample: { ...prior[4].sample, poses: prior[4].sample.poses.map(p => ({ ...p, flags: 0, displayFlags: 0 })) } };
       v.update(...args); v.renderFrame(); const invalid = v.body.root.visible;
       args[4] = { ...prior[4], sample: { ...prior[4].sample, poses: prior[4].sample.poses.map(p => ({ ...p, stale: true })) } }; v.update(...args); v.renderFrame();
       const colors = []; v.body.root.traverse(o => { if (o.isSkinnedMesh) colors.push(o.material.color.getHexString()); });
