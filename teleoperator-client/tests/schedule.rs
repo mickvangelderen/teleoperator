@@ -87,3 +87,38 @@ fn arrivals_before_the_scheduled_slot_do_not_look_one_interval_late() {
     }
     assert_eq!(lead.estimate(), None);
 }
+
+#[test]
+fn acquisition_before_or_after_the_slot_can_establish_delivery() {
+    let timing = Timing {
+        interval: 16_000_000,
+        phase: 50_000,
+        prediction_offset: 0,
+    };
+    let mut lead = DeliveryLead::default();
+    for i in 1..=8 {
+        let slot = i * timing.interval + timing.phase;
+        let received_at = slot + 500_000;
+        lead.observe(
+            timing,
+            DeliveryObservation {
+                acquired_at: if i % 2 == 0 {
+                    slot + 60_000
+                } else {
+                    slot - 120_000
+                },
+                received_at,
+                clock: ClockEstimate {
+                    offset_ns: 0,
+                    delay_ns: 400_000,
+                    observed_at: received_at,
+                    rate: 0.,
+                },
+                upper_offset_ns: 300_000,
+                position: None,
+            },
+            100_000,
+        );
+    }
+    assert_eq!(lead.estimate(), Some(500_000));
+}

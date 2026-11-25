@@ -111,3 +111,18 @@ test("ordinary decode cost is covered without predicting extra frames after one 
   for (let i = 0; i < 20; i++) timing.received(4, now);
   assert.equal(timing.schedule(schedule(), now, 20, clock)!.predictionOffset - before.predictionOffset, ns(2));
 });
+
+test("a warm decode window replaces the startup allowances with measured frame and decode costs", () => {
+  const tracker = new PublicationTiming(), now = frames(tracker, 1000, 10);
+  const clock = { offset: 0n, delay: ns(4), at: now };
+  const pathMs = 3;
+  const cold = tracker.schedule(schedule(100), now, 0, clock, pathMs)!;
+  for (let i = 0; i < 8; i++) tracker.received(0.4, now);
+  const warm = tracker.schedule(schedule(100), now, 0, clock, pathMs)!;
+  // At steady cadence there is one resolution allowance on the measured
+  // decode duration and one on the frame deadline.
+  assert.equal(warm.predictionOffset, ns(3 + 0.4 + 0.1 + 0.1));
+  assert.ok(warm.predictionOffset < cold.predictionOffset);
+  assert.equal(mod(warm.phase + warm.predictionOffset, warm.interval),
+    mod(cold.phase + cold.predictionOffset, cold.interval));
+});

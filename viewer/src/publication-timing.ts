@@ -2,7 +2,7 @@ import type { Timing } from "./protocol";
 import { median } from "./statistics";
 import { consumptionSchedule } from "./wasm-client";
 
-import type { ClockEstimate } from "./clock";
+import { BROWSER_CLOCK_PRECISION_NS, type ClockEstimate } from "./clock";
 const ns = (ms: number) => BigInt(Math.round(ms * 1e6));
 const modulo = (value: bigint, interval: bigint) => ((value % interval) + interval) % interval;
 export const SCHEDULE_UPDATE_INTERVAL_MS = 1000;
@@ -62,19 +62,24 @@ export class PublicationTiming {
     const callbackDelay = median(this.callbackDelays);
     const frameJitter = median(this.intervals.map(i => Math.abs(i - cadence)));
     const costs = this.processing.filter(p => now - p.at < 2000).map(p => p.duration).sort((a, b) => a - b);
-    const receiveCost = Math.max(1, costs[Math.floor((costs.length - 1) * 0.9)] ?? 1);
-    // Leave time for decoding plus a small arrival margin, enlarged by measured jitter.
-    // Acquisition can precede a publication slot by a full device poll or more.
-    // Only clock probes estimate transit independently of the retained sample's age.
-    const probeJitter = Math.abs(transit - Number(clock.delay) / 2e6);
-    const arrivalMargin = 2 + Math.min(50, 2 * frameJitter + probeJitter);
-    const lead = transit + Math.min(50, receiveCost) + arrivalMargin;
+    const measuredCost = costs[Math.floor((costs.length - 1) * 0.9)];
+    const resolution = Number(BROWSER_CLOCK_PRECISION_NS) / 1e6;
+    // Bootstrap with a fixed decode and arrival allowance. Once ordinary
+    // receive costs are known, budget for decoding and early frame callbacks.
+    // The median probe transit estimate already includes typical queueing.
+    const measured = costs.length >= 8;
+    const receiveCost = Math.min(50, measured ? measuredCost + resolution : Math.max(1, measuredCost ?? 1));
+    const earlyCallback = callbackDelay - Math.min(...this.callbackDelays);
+    const arrivalMargin = measured
+      ? resolution + earlyCallback + 2 * frameJitter
+      : 2 + Math.min(50, 2 * frameJitter + Math.abs(transit - Number(clock.delay) / 2e6));
+    const lead = transit + receiveCost + arrivalMargin;
     // Choose an upcoming render far enough away for the reliable update to reach the server.
     const anchor = this.lastFrame + callbackDelay;
     const framesAhead = Math.max(1, Math.ceil((now + transit + 2 + lead - anchor) / cadence));
     const renderAt = anchor + framesAhead * cadence;
     const effect = ns(renderAt + renderToPhotonMs);
-    const schedule = consumptionSchedule(interval, effect, clock.offset, ns(transit), ns(Math.min(50, receiveCost)), ns(arrivalMargin + renderToPhotonMs));
+    const schedule = consumptionSchedule(interval, effect, clock.offset, ns(transit), ns(receiveCost), ns(arrivalMargin + renderToPhotonMs));
     if (schedule) return { interval: schedule.interval, phase: schedule.phase, predictionOffset: schedule.prediction_offset };
   }
 }

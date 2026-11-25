@@ -78,9 +78,9 @@ impl DeliveryLead {
                 .is_some_and(|(at, delay)| at > cutoff && delay > budget)
     }
 
-    /// Publications carry no send timestamp. Measure slot-to-receipt only
-    /// when independent acquisition, sequence and arrival bounds admit one
-    /// slot. After eight unattributable arrivals, fall back to clock probes.
+    /// Publications carry no slot identifier. Estimate slot-to-receipt from
+    /// acquisition time when the sequence and receipt bounds agree. After
+    /// eight unattributable arrivals, fall back to clock probes.
     pub fn observe(&mut self, timing: Timing, sample: DeliveryObservation, precision_ns: u64) {
         if timing.validate().is_err()
             || sample.received_at < sample.clock.observed_at
@@ -109,9 +109,12 @@ impl DeliveryLead {
         }
         let interval = i128::from(timing.interval);
         let slot = |time: i128| time - (time - i128::from(timing.phase)).rem_euclid(interval);
-        // Estimate only from slots in the acquisition-to-arrival window. A
-        // packet received early must not be attributed to the previous slot.
-        let mut lower_slot = acquired + (i128::from(timing.phase) - acquired).rem_euclid(interval);
+        // Acquisition can finish on either side of the planned slot. Use the
+        // nearest slot as an estimate, breaking half-interval ties toward the
+        // older one. Sequence progress can move a cached acquisition forward.
+        // The receipt bound still excludes a slot that has not arrived yet.
+        let first_slot = i128::from(timing.phase % timing.interval);
+        let mut lower_slot = slot(acquired + (interval - 1) / 2).max(first_slot);
         if let (Some((at, Some(previous))), Some(position)) = (self.anchor, sample.position) {
             if position <= previous {
                 return;
