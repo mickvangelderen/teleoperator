@@ -17,7 +17,7 @@ export class TimeSeriesGraph extends HTMLElement {
     this.unit = unit; this.minimumMax = minimumMax;
     this.canvas.id = id;
     this.canvas.setAttribute("role", "img");
-    this.canvas.setAttribute("aria-label", `${label} in ${unit} over the last ten seconds. Exact summaries are in the adjacent table.`);
+    this.canvas.setAttribute("aria-label", `${label} in ${unit}. Exact summaries are in the adjacent table.`);
     this.replaceChildren(this.canvas);
   }
 

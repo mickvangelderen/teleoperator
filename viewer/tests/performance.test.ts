@@ -2,20 +2,58 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { GpuTimer, MetricHistory, profiler, summarize } from "../src/performance";
 
-test("timing capture retains a bounded rolling window and its worst hiccup", () => {
-  const history = new MetricHistory(4);
-  history.add(0, 999);
-  history.add(10_000, 2); history.add(10_100, 4);
-  history.add(10_200, 150); history.add(10_300, 6);
-  history.add(10_400, NaN); history.add(10_400, -1);
-  const samples = history.samples(10_400);
-  assert.equal(samples.length, 4);
-  assert.deepEqual(summarize(samples), { current: 6, median: 5, p95: 150, max: 150 });
-  assert.deepEqual(history.samples(20_250), [{ at: 10_300, value: 6 }]);
+test("sparse measurements stay on the graph for 30 s and leave the table after 5 s", () => {
+  const history = new MetricHistory();
+  for (const [at, value] of [[9_999, 100], [10_000, 90], [15_000, 80], [35_000, 70],
+    [35_001, 12], [38_000, 3], [39_000, 1], [40_000, 4], [40_001, 50]]) history.add(at, value);
+  history.add(40_002, NaN); history.add(40_002, -1);
+  const capture = history.snapshot(40_000);
+  assert.deepEqual(capture.samples.map(sample => sample.value), [90, 80, 70, 12, 3, 1, 4]);
+  assert.deepEqual(capture.summary, { average: 5, current: 4, median: 3.5, p95: 12, max: 12 });
+  const quiet = history.snapshot(45_001);
+  assert.deepEqual(quiet.samples.map(sample => sample.value), [70, 12, 3, 1, 4, 50]);
+  assert.equal(quiet.summary, null);
+  assert.deepEqual(history.snapshot(70_002).samples, []);
   history.clear();
-  assert.deepEqual(history.samples(20_250), []);
-  assert.equal(summarize([]), null);
+  assert.deepEqual(history.snapshot(40_001), { samples: [], summary: null });
   assert.equal(summarize([{ value: 1 }, { value: 100 }, { value: 2 }])?.median, 2);
+});
+
+test("a 1 kHz series plots a full 30 s with its spikes and summarizes every recent sample", () => {
+  const history = new MetricHistory();
+  for (let at = 0; at <= 42_025; at++) {
+    let value = 2;
+    if (at === 20_011) value = 1_000;
+    if (at > 37_025 && at % 10 === 0) value = 12;
+    history.add(at, value);
+  }
+  const { samples, summary } = history.snapshot(42_025);
+  assert.deepEqual(samples[0], { at: 12_025, value: 2 });
+  assert.deepEqual(samples.at(-1), { at: 42_025, value: 2 });
+  assert.ok(samples.some(sample => sample.at === 20_011 && sample.value === 1_000));
+  assert.ok(samples.length < 2_500, "Canvas work stays bounded as the measurement rate rises");
+  assert.deepEqual(summary, { average: 3, current: 2, median: 2, p95: 12, max: 12 });
+});
+
+test("payload graphs keep one-second transfer rates and table averages expire after 5 s", context => {
+  let now = 40_000;
+  context.mock.method(performance, "now", () => now);
+  profiler.start();
+  try {
+    for (const [at, bytes] of [[10_000, 90_000], [35_000, 10_000], [36_000, 4_000], [36_300, 2_000]]) {
+      profiler.transfer("received", bytes, at);
+      profiler.sampleTransfer(at);
+    }
+    profiler.sampleTransfer(now);
+    const capture = profiler.snapshot(), received = capture.transfer.find(series => series.key === "received")!;
+    assert.equal(capture.windowMs, 30_000);
+    assert.deepEqual(received.samples.map(sample => sample.value), [90, 10, 4, 6, 0]);
+    assert.deepEqual(received.summary, { average: 10 / 3, current: 0, median: 4, p95: 6, max: 6 });
+    now += 5_000;
+    const quiet = profiler.snapshot().transfer.find(series => series.key === "received")!;
+    assert.equal(quiet.summary, null);
+    assert.deepEqual(quiet.samples.map(sample => sample.value), [10, 4, 6, 0]);
+  } finally { profiler.stop(); }
 });
 
 function gpuFixture() {

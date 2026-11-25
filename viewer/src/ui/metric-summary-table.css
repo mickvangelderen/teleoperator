@@ -1,3 +1,6 @@
-metric-summary-table { display: block; min-width: 0; }
+metric-summary-table { display: block; min-width: 0; overflow-x: auto; }
 .timing-summary th, .timing-summary td { padding: 6px var(--space-1); text-align: right; font-size: var(--text-sm); }
-.timing-summary th:first-child { text-align: left; }
+.timing-summary th:first-child { text-align: left; white-space: normal; }
+@media (max-width: 600px) {
+  .timing-summary th, .timing-summary td { padding-inline: 2px; }
+}

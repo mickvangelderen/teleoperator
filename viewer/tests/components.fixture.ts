@@ -99,8 +99,8 @@ const layout = document.createElement("section"); layout.className = "panel timi
 const graph = new TimeSeriesGraph(), summary = new MetricSummaryTable();
 graph.configure("example-detail", "Example timings", "ms", 40);
 const definitions = { example: { label: "Example", color: groupColor(0) } };
-summary.configure("example", "Example timings", "ms", "last 10 s", definitions);
-const series = [{ key: "example", color: groupColor(0), samples: [{ at: 0, value: 5 }, { at: 5000, value: undefined }, { at: 9000, value: 10 }, { at: 10000, value: 15 }], summary: { current: 15, median: 10, p95: 15, max: 15 } }];
+summary.configure("example", "Example timings", "ms", "last 5 s", definitions);
+const series = [{ key: "example", color: groupColor(0), samples: [{ at: 0, value: 5 }, { at: 5000, value: undefined }, { at: 9000, value: 10 }, { at: 10000, value: 15 }], summary: { average: 12.5, current: 15, median: 12.5, p95: 15, max: 15 } }];
 summary.update(series);
 layout.append(graph, summary); fixture.append(layout);
 graph.update(series, 10000, 10000);

@@ -1,5 +1,5 @@
 // Uses the same browser timing APIs as OpenArm Teleop, with independent Viewer instrumentation.
-import { RollingRate } from "./statistics";
+import { DASHBOARD_HISTORY_MS, DASHBOARD_SUMMARY_MS, RollingRate } from "./statistics";
 export const metrics = {
   frame: { label: "Animation frame", color: "var(--series-frame)" },
   interval: { label: "Render interval", color: "var(--series-interval)" },
@@ -12,7 +12,6 @@ export const metrics = {
 } as const;
 export type Metric = keyof typeof metrics;
 const keys = Object.keys(metrics) as Metric[];
-const windowMs = 10_000;
 export const transferMetrics = {
   received: { label: "Received total", color: "var(--series-receive)" },
   sent: { label: "Sent total", color: "var(--series-render)" },
@@ -21,29 +20,53 @@ export const transferMetrics = {
 type TransferMetric = keyof typeof transferMetrics;
 const transferKeys = Object.keys(transferMetrics) as TransferMetric[];
 
+type Sample = { at: number; value: number };
+type PlotBucket = { start: number; samples: Sample[]; min: Sample; max: Sample };
+const plotBucketMs = 50;
+
 export class MetricHistory {
-  private times: Float64Array;
-  private values: Float64Array;
-  private count = 0;
-  private next = 0;
-  constructor(private capacity = 8192) {
-    this.times = new Float64Array(capacity);
-    this.values = new Float64Array(capacity);
-  }
-  clear() { this.count = this.next = 0; }
+  private buckets: PlotBucket[] = [];
+
+  clear() { this.buckets.length = 0; }
+
   add(at: number, value: number) {
     if (!Number.isFinite(at) || !Number.isFinite(value) || value < 0) return;
-    const slot = this.next++ % this.capacity;
-    this.times[slot] = at; this.values[slot] = value;
-    this.count = Math.min(this.count + 1, this.capacity);
-  }
-  samples(now: number) {
-    const samples: { at: number; value: number }[] = [];
-    for (let i = this.next - this.count; i < this.next; i++) {
-      const slot = i % this.capacity, at = this.times[slot];
-      if (at >= now - windowMs && at <= now) samples.push({ at, value: this.values[slot] });
+    const sample = { at, value };
+    const start = Math.floor(at / plotBucketMs) * plotBucketMs;
+    const bucket = this.buckets.at(-1);
+    if (bucket?.start === start) {
+      bucket.samples.push(sample);
+      if (value < bucket.min.value) bucket.min = sample;
+      if (value > bucket.max.value) bucket.max = sample;
+    } else {
+      while (this.buckets.length && this.buckets[0].start + plotBucketMs <= at - DASHBOARD_HISTORY_MS)
+        this.buckets.shift();
+      this.buckets.push({ start, samples: [sample], min: sample, max: sample });
     }
-    return samples;
+  }
+
+  snapshot(now: number) {
+    const samples: Sample[] = [], recent: Sample[] = [];
+    const plotStart = now - DASHBOARD_HISTORY_MS, summaryStart = now - DASHBOARD_SUMMARY_MS;
+    for (const bucket of this.buckets) {
+      const raw = bucket.samples, first = raw[0], last = raw[raw.length - 1];
+      if (last.at < plotStart || first.at > now) continue;
+      if (last.at > summaryStart) {
+        for (const sample of raw) if (sample.at > summaryStart && sample.at <= now) recent.push(sample);
+      }
+      if (raw.length <= 4 || first.at < plotStart || last.at > now) {
+        for (const sample of raw) if (sample.at >= plotStart && sample.at <= now) samples.push(sample);
+      } else {
+        // Draw the ends and extrema of dense buckets so short hiccups stay visible.
+        const { min, max } = bucket;
+        const extrema = min.at <= max.at ? [min, max] : [max, min];
+        samples.push(first);
+        for (const point of extrema)
+          if (point !== first && point !== last && point !== samples.at(-1)) samples.push(point);
+        samples.push(last);
+      }
+    }
+    return { samples, summary: summarize(recent) };
   }
 }
 
@@ -51,6 +74,7 @@ export function summarize(samples: { value: number }[]) {
   if (!samples.length) return null;
   const values = samples.map(s => s.value).sort((a, b) => a - b), mid = Math.floor(values.length / 2);
   return {
+    average: values.reduce((total, value) => total + value, 0) / values.length,
     current: samples.at(-1)!.value,
     median: values.length % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2,
     p95: values[Math.ceil(values.length * 0.95) - 1],
@@ -184,15 +208,9 @@ class Profiler {
   snapshot() {
     const end = performance.now();
     return {
-      end, windowMs, threeRevision: this.threeRevision, gpuStatus: this.gpuStatus,
-      metrics: keys.map(key => {
-        const samples = this.histories[key].samples(end);
-        return { key, ...metrics[key], summary: summarize(samples), samples };
-      }),
-      transfer: transferKeys.map(key => {
-        const samples = this.transferHistories[key].samples(end);
-        return { key, ...transferMetrics[key], summary: summarize(samples), samples };
-      }),
+      end, windowMs: DASHBOARD_HISTORY_MS, threeRevision: this.threeRevision, gpuStatus: this.gpuStatus,
+      metrics: keys.map(key => ({ key, ...metrics[key], ...this.histories[key].snapshot(end) })),
+      transfer: transferKeys.map(key => ({ key, ...transferMetrics[key], ...this.transferHistories[key].snapshot(end) })),
     };
   }
 }
