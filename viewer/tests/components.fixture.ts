@@ -8,15 +8,15 @@ import type { SubscriptionPort } from "../src/subscription-editor";
 import { MetricSummaryTable } from "../src/ui/metric-summary-table";
 import { TimeSeriesGraph } from "../src/ui/time-series-graph";
 import { panelHeader } from "../src/ui/panel";
-import { mountFreshnessIndicator } from "../src/freshness-view";
-import { summarizeFreshness } from "../src/freshness";
+import { mountSampleAge } from "../src/sample-age-view";
+import { summarizeDeliveryHealth } from "../src/delivery-health";
 import { mountSparkline, mountGroupLegend, groupColor } from "../src/sparkline";
 import type { Request, Capabilities } from "../src/protocol";
 
 const fixture = document.querySelector<HTMLElement>("#fixture")!;
 fixture.innerHTML = `<h1>Viewer components</h1>
   <section class="metrics" aria-label="Example metrics">
-    <viewer-metric id="example-metric" label="SAMPLE AGE" unit="ms" precision="2"></viewer-metric>
+    <viewer-metric id="example-metric" label="SAMPLE LAG" unit="ms" precision="2"></viewer-metric>
     <viewer-metric id="missing-metric" label="UNAVAILABLE" unit="Hz" precision="1"></viewer-metric>
   </section>`;
 const metric = fixture.querySelector<MetricDisplay>("#example-metric")!;
@@ -47,15 +47,15 @@ const capabilities: Capabilities = {
     { id: `button-${group}`, name: "Button", description: "Example button", kind: 2, formats: [1], group, spaces: [] },
   ]),
 };
-const freshnessMetric = new MetricDisplay();
-freshnessMetric.id = "freshness-example"; freshnessMetric.setAttribute("label", "SAMPLE FRESHNESS");
-freshnessMetric.setAttribute("unit", "ms"); freshnessMetric.setAttribute("precision", "1");
-fixture.querySelector(".metrics")!.append(freshnessMetric);
-const freshness = mountFreshnessIndicator(freshnessMetric);
+const sampleAgeMetric = new MetricDisplay();
+sampleAgeMetric.id = "age-example"; sampleAgeMetric.setAttribute("label", "SAMPLE AGE");
+sampleAgeMetric.setAttribute("unit", "ms"); sampleAgeMetric.setAttribute("precision", "1");
+fixture.querySelector(".metrics")!.append(sampleAgeMetric);
+const age = mountSampleAge(sampleAgeMetric);
 for (const [atMs, ages] of [[1000, [10, 40, 30]], [1100, [20, 60, 50]]] as const) {
-  freshness.update([0, 1].map(group => ({ group, key: String(group), continuous: true, onChange: false, arrival: 60,
-    freshness: ages[group + 1], medianFreshness: group === 0 ? (atMs === 1000 ? 40 : 50) : (atMs === 1000 ? 30 : 40) })), summarizeFreshness(ages.map((ageMs, i) => ({ id: i, group: i === 2 ? 1 : 0, generation: i,
-    status: "Fresh", ageMs, thresholdMs: 100, intervalMs: 16 })), atMs), capabilities);
+  age.update([0, 1].map(group => ({ group, key: String(group), continuous: true, onChange: false, arrival: 60,
+    age: ages[group + 1], medianAge: group === 0 ? (atMs === 1000 ? 40 : 50) : (atMs === 1000 ? 30 : 40) })), summarizeDeliveryHealth(ages.map((deliveryMs, i) => ({ id: i, group: i === 2 ? 1 : 0, generation: i,
+    status: "Fresh", deliveryMs, thresholdMs: 100, intervalMs: 16 })), atMs), capabilities);
 }
 const requests: Request[] = [], session = new Session(), automatic = new Set<number>();
 session.receive({ tag: 2, version: 1 }); session.receive({ tag: 3, capabilities });

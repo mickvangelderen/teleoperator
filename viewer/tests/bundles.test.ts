@@ -44,7 +44,7 @@ test("static receive traces order each bundle against an unwrapped subscription 
   }
 });
 
-test("sparse publications retain original values, times and freshness; duplicate/older packets still ACK", () => {
+test("sparse publications retain original values, times and delivery health; duplicate/older packets still ACK", () => {
   const s = setup(); s.tracking(publication(0n,[0,1,2],100n),100); s.takeAcknowledgments();
   const original = s.active.get(1)!.bundles[1];
   s.tracking(publication(2n,[0,2],200n,false),400);
@@ -126,7 +126,7 @@ test("on-change pose silence retains geometry and original acquisition metadata 
   assert.equal(value.stale,false);assert.equal(value.packet!.timestamp,100n);
   assert.equal(s.active.get(1)!.bundles[1],original);
   assert.equal(spatialFrames(s,60_000).poses.poses.length,1);
-  assert.equal(s.freshness(60_000).status,"Inactive","Intentional silence does not establish live acquisition freshness");
+  assert.equal(s.deliveryHealth(60_000).status,"Inactive","Intentional silence does not establish continuous delivery health");
   s.receive({tag:8,id:1,reason:"Ended"});assert.equal(currentValues(s,60_001).size,0);assert.equal(spatialFrames(s,60_001).poses.poses.length,0);
 });
 

@@ -113,14 +113,14 @@ test("control messages send whole and reject the smaller negotiated limit", () =
   }finally{Object.assign(globalThis,{RTCPeerConnection:original});}
 });
 
-test("freshness observers change during silence without disconnecting", async context => {
+test("delivery health observers change during silence without disconnecting", async context => {
   context.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   let now = 1000;
   context.mock.method(performance, "now", () => now);
   context.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ type: "answer", sdp: "test" })));
   const original = globalThis.RTCPeerConnection;
   Object.assign(globalThis, { RTCPeerConnection: Peer });
-  const updates: string[] = [], c = new Connection(state => updates.push(state.freshness.status));
+  const updates: string[] = [], c = new Connection(state => updates.push(state.deliveryHealth.status));
   try {
     await c.connect();
     receiveFixture(c.session, { tag: 2, version: 1 }); receiveFixture(c.session, { tag: 3, capabilities: caps() });
@@ -131,22 +131,22 @@ test("freshness observers change during silence without disconnecting", async co
     bytes[0] = 9; view.setUint32(1, 1, true); view.setBigUint64(13, NON_MAX, true);
     view.setBigUint64(5, 990_000_000n, true); view.setFloat64(69, 1, true);
     Peer.latest.tracking.onmessage!({ data: bytes.buffer });
-    assert.equal(c.state.freshness.status, "Fresh");
+    assert.equal(c.state.deliveryHealth.status, "Fresh");
     now = 1007;
     c.frame(1002, now, 20);
-    assert.equal(c.state.freshness.atMs, now);
-    assert.equal(c.state.freshness.worst?.ageMs, 10, "Later frames retain the measured delivery latency");
+    assert.equal(c.state.deliveryHealth.atMs, now);
+    assert.equal(c.state.deliveryHealth.worst?.deliveryMs, 10, "Later frames retain the measured delivery latency");
     now = 1544; context.mock.timers.tick(548);
-    assert.equal(c.state.status, "Connected"); assert.equal(c.state.freshness.status, "Stalled");
+    assert.equal(c.state.status, "Connected"); assert.equal(c.state.deliveryHealth.status, "Stalled");
     assert.ok(updates.includes("Stalled"));
     view.setBigUint64(5, 1_534_000_000n, true);
     Peer.latest.tracking.onmessage!({ data: bytes.buffer });
-    assert.equal(c.state.freshness.status, "Fresh");
+    assert.equal(c.state.deliveryHealth.status, "Fresh");
     c.close();
-    assert.equal(c.state.freshness.status, "Inactive");
+    assert.equal(c.state.deliveryHealth.status, "Inactive");
     const count = updates.length;
     now += 500; context.mock.timers.tick(500);
-    assert.equal(updates.length, count, "Closing cancels freshness polling");
+    assert.equal(updates.length, count, "Closing cancels delivery health polling");
   } finally { c.close(); Object.assign(globalThis, { RTCPeerConnection: original }); }
 });
 
@@ -187,14 +187,14 @@ test("automatic updates encode display refresh rate and its changes without exce
   } finally { Object.assign(globalThis, { RTCPeerConnection: original }); }
 });
 
-test("automatic schedules encode bounded updates, preserve freshness, and follow display delay", context => {
+test("automatic schedules encode bounded updates, preserve delivery health, and follow display delay", context => {
   const original = globalThis.RTCPeerConnection;
   Object.assign(globalThis, { RTCPeerConnection: Peer });
   context.mock.method(performance, "now", () => 1000);
   const c = connection();
   try {
     c.publish(request, true); receiveFixture(c.session, { tag: 5, id: 1 });
-    const sub = c.session.active.get(1)!, baseline = sub.freshness;
+    const sub = c.session.active.get(1)!, baseline = sub.deliveryBaseline;
     timingFrames(c, 1000);
     assert.equal(updates().length, 0, "Missing clocks never produce guessed phase updates");
     setClock(c.session, { offset: 1_234_567_890n, delay: 20_000_000n, at: 1200 });
@@ -204,7 +204,7 @@ test("automatic schedules encode bounded updates, preserve freshness, and follow
     assert.equal(first.interval, 16_666_667n);
     assert.equal(first.delay, 33_000_000n, "10 ms transit + 1 ms decode + 2 ms margin + 20 ms photon delay");
     assert.ok(first.phase >= 0n && first.phase < first.interval);
-    assert.equal(sub.freshness, baseline, "Phase changes must not erase the acquisition freshness baseline");
+    assert.equal(sub.deliveryBaseline, baseline, "Phase changes must not erase the delivery baseline");
     timingFrames(c, 1433.3333333, 60, 46);
     assert.equal(updates().length, 1, "Updates are limited to once a second per subscription");
     timingFrames(c, 2200, 60);
@@ -244,8 +244,8 @@ test("retained acquisitions and skipped slots do not advance the automatic publi
         assert.ok(c.session.unreliable(packet, frame - 2));
       }
       c.frame(frame, frame, 0);
-      const age = c.session.freshness(frame).worst!.ageMs!;
-      assert.ok(Math.abs(age - 10) < 0.001, "Repeated and skipped slots preserve first delivery");
+      const delivery = c.session.deliveryHealth(frame).worst!.deliveryMs!;
+      assert.ok(Math.abs(delivery - 10) < 0.001, "Repeated and skipped slots preserve first delivery");
     }
     assert.equal(updates().length, 1, "Source age must not change the timing sent on the wire");
     assert.equal(initial.delay, 4_000_000n);

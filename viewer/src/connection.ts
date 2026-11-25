@@ -2,7 +2,7 @@ import { Session } from "./session";
 import { preferredFormat, restGroup, timing, MAX_CLIENT_MESSAGE } from "./protocol";
 import type { Request } from "./protocol";
 import { profiler } from "./performance";
-import type { Freshness } from "./freshness";
+import type { DeliveryHealth } from "./delivery-health";
 import type { Recorder } from "./recording";
 import { PublicationTiming, scheduleNeedsUpdate, SCHEDULE_UPDATE_INTERVAL_MS } from "./publication-timing";
 
@@ -13,7 +13,7 @@ export type State = {
   tracking: string;
   source: string;
   session?: Session;
-  freshness: Freshness;
+  deliveryHealth: DeliveryHealth;
 };
 export const initialState = (): State => ({
   status: "Disconnected",
@@ -21,7 +21,7 @@ export const initialState = (): State => ({
   control: "closed",
   tracking: "closed",
   source: "unknown",
-  freshness: { status: "Inactive", atMs: 0, streams: [] },
+  deliveryHealth: { status: "Inactive", atMs: 0, streams: [] },
 });
 
 export const MAX_UNRELIABLE_BACKLOG = 4096; // Small ACK/probe backlog; never queue protocol messages locally.
@@ -53,7 +53,7 @@ export class Connection {
   private deadline?: ReturnType<typeof setTimeout>;
   private stopped = false;
   private clockTimer?: ReturnType<typeof setInterval>;
-  private freshnessTimer?: ReturnType<typeof setInterval>;
+  private deliveryTimer?: ReturnType<typeof setInterval>;
   constructor(private readonly update: (state: State) => void, private readonly recording?: Recorder) { this.state.session = this.session; }
 
   async connect(address?: string, onHealthy?: (health: unknown) => void) {
@@ -145,7 +145,7 @@ export class Connection {
                 this.subscribed = true;
                 this.probeClock();
                 this.clockTimer = setInterval(() => this.probeClock(), 250);
-                this.freshnessTimer = setInterval(() => this.emit(), 16);
+                this.deliveryTimer = setInterval(() => this.emit(), 16);
                 const c = this.session.capabilities!;
                 c.groups.forEach((max, group) => {
                   const samples = c.descriptors.flatMap((d, descriptor) => d.group === group ? [{ descriptor, format: preferredFormat(d), space: d.spaces[0] ?? 0 }] : []);
@@ -264,7 +264,7 @@ export class Connection {
     if (this.stopped || !this.visible) return;
     this.renderToPhotonMs = renderToPhotonMs;
     this.session.consume(now, renderToPhotonMs);
-    this.refreshFreshness(now);
+    this.refreshDeliveryHealth(now);
     this.timing.frame(frameTime, now);
     if (this.session.phase !== "ready") return;
     for (const sub of this.session.active.values()) {
@@ -321,11 +321,11 @@ export class Connection {
   }
 
   private emit() {
-    this.refreshFreshness();
+    this.refreshDeliveryHealth();
     if (!this.stopped) this.update(this.state);
   }
-  private refreshFreshness(now = performance.now()) {
-    this.state.freshness = this.session.freshness(now);
+  private refreshDeliveryHealth(now = performance.now()) {
+    this.state.deliveryHealth = this.session.deliveryHealth(now);
   }
   private fail(message: string) {
     this.close();
@@ -340,12 +340,12 @@ export class Connection {
     this.abort.abort();
     clearTimeout(this.deadline);
     clearInterval(this.clockTimer);
-    clearInterval(this.freshnessTimer);
+    clearInterval(this.deliveryTimer);
     this.pc.close();
     this.automatic.clear(); this.scheduleUpdates.clear(); this.replacements.clear();
     delete this.state.session;
     this.session.retire();
-    this.refreshFreshness();
+    this.refreshDeliveryHealth();
     this.state.status = "Disconnected";
     this.state.detail = "Disconnected. Reconnect to inspect the device.";
     this.state.source = "unknown";

@@ -2,8 +2,8 @@ import { Client } from "./wasm-client";
 import type { Capabilities as PeerCapabilities, Channel, ClientEvent, ReceivedBundle as PeerBundle, Request as PeerRequest, Value as PeerValue } from "./wasm-client";
 import { changedOnly, counterKind, publicationRate, width } from "./protocol";
 import type { Capabilities, Packet, Request, Timing, Value } from "./protocol";
-import { FreshnessBaseline, stalledAcquisition, summarizeFreshness } from "./freshness";
-import type { StreamFreshness } from "./freshness";
+import { DeliveryBaseline, stalledAcquisition, summarizeDeliveryHealth } from "./delivery-health";
+import type { StreamDeliveryHealth } from "./delivery-health";
 import { BROWSER_CLOCK_PRECISION_NS, type ClockEstimate } from "./clock";
 
 type ReceivedPrediction = { packet: Packet; values: Value[]; arrivedAt: number; acquiredAtArrival: number; position: bigint };
@@ -13,7 +13,7 @@ export type Subscription = {
   bundles: (ReceivedBundle | undefined)[]; version: number;
   counters: Map<number, bigint>; deltas: Map<number, bigint>;
   arrivals: number[]; packets: number; bytes: number;
-  freshness: FreshnessBaseline;
+  deliveryBaseline: DeliveryBaseline;
   deliveryMs?: number;
 };
 export const selectedBundle = (s: Subscription, index: number) => s.bundles[index]?.consumed ?? s.bundles[index];
@@ -90,7 +90,7 @@ export class Session {
   changeSchedule(id: number, timing: Timing) {
     this.client.command({ UpdateSchedule: { id, timing: peerTiming(timing) } });
     const sub = this.active.get(id)!;
-    if (sub.request.interval !== timing.interval) sub.freshness = new FreshnessBaseline();
+    if (sub.request.interval !== timing.interval) sub.deliveryBaseline = new DeliveryBaseline();
     Object.assign(sub.request, { interval: timing.interval, phase: timing.phase, predictionOffset: timing.predictionOffset });
   }
   requestProbe() { this.client.command("Probe"); }
@@ -127,10 +127,17 @@ export class Session {
     const c = this.client.clockEstimate(ns(now));
     if (c) return { offset: c.offset_ns, delay: c.delay_ns, at: ms(c.observed_at) };
   }
-  sampleAge(timestamp: bigint, now: number, renderToPhotonMs = 0) {
+  sampleAge(acquired: bigint, computeTime: number) {
+    return this.elapsedSince(acquired, computeTime);
+  }
+  sampleLag(represented: bigint, computeTime: number, renderToPhotonMs = 0) {
+    const elapsed = this.elapsedSince(represented, computeTime);
+    return elapsed === undefined ? undefined : elapsed + renderToPhotonMs;
+  }
+  private elapsedSince(timestamp: bigint, now: number) {
     const clock = this.clockEstimate(now);
     if (!clock || now < clock.at || now - clock.at > 30_000) return undefined;
-    return ms(ns(now) + clock.offset - timestamp) + renderToPhotonMs;
+    return ms(ns(now) + clock.offset - timestamp);
   }
   consume(now: number, offsetMs = 0) {
     const clock = this.clockEstimate(now);
@@ -148,24 +155,24 @@ export class Session {
       });
     }
   }
-  // Policies can evaluate at their own control tick; freshness does not imply sample validity.
-  freshness(now: number) {
-    const streams: StreamFreshness[] = [];
+  // Policies can evaluate at their own control tick; delivery health is independent of sample validity.
+  deliveryHealth(now: number) {
+    const streams: StreamDeliveryHealth[] = [];
     for (const sub of this.active.values()) {
       if (changedOnly(sub.request)) continue;
       const intervalMs = 1000 / publicationRate(sub.request);
       const stalled = sub.acquiredAtArrival !== undefined && stalledAcquisition(sub.acquiredAtArrival, now, intervalMs);
-      const ageMs = stalled ? undefined : sub.deliveryMs;
-      if (ageMs !== undefined && sub.freshness.thresholdMs === undefined) {
+      const deliveryMs = stalled ? undefined : sub.deliveryMs;
+      if (deliveryMs !== undefined && sub.deliveryBaseline.thresholdMs === undefined) {
         const clock = this.clockEstimate(now);
-        if (clock) sub.freshness.bootstrap(intervalMs, Number(clock.delay) / 2e6);
+        if (clock) sub.deliveryBaseline.bootstrap(intervalMs, Number(clock.delay) / 2e6);
       }
-      const { thresholdMs, latencyMs, jitterMs } = sub.freshness;
+      const { thresholdMs, latencyMs, jitterMs } = sub.deliveryBaseline;
       streams.push({ id: sub.request.id, group: sub.request.group, generation: sub.generation, intervalMs,
-        ageMs, thresholdMs, latencyMs, jitterMs,
-        status: stalled ? "Stalled" : ageMs === undefined || thresholdMs === undefined ? "Unknown" : ageMs > thresholdMs ? "Late" : "Fresh" });
+        deliveryMs, thresholdMs, latencyMs, jitterMs,
+        status: stalled ? "Stalled" : deliveryMs === undefined || thresholdMs === undefined ? "Unknown" : deliveryMs > thresholdMs ? "Late" : "Fresh" });
     }
-    return summarizeFreshness(streams, now);
+    return summarizeDeliveryHealth(streams, now);
   }
   latestNetworkLatency(now: number) {
     const probe = this.clockObservations.at(-1);
@@ -189,7 +196,7 @@ export class Session {
       const { id } = event.Accepted, request = this.pending.get(id)!;
       this.pending.delete(id); this.outcome(id, "accepted");
       this.active.set(id, { request, bundles: request.bundles.map(() => undefined), version: 0, generation: this.nextGeneration++,
-        counters: new Map(), deltas: new Map(), arrivals: [], packets: 0, bytes: 0, freshness: new FreshnessBaseline() });
+        counters: new Map(), deltas: new Map(), arrivals: [], packets: 0, bytes: 0, deliveryBaseline: new DeliveryBaseline() });
       this.detail = `Subscription ${id} accepted`;
     } else if ("Rejected" in event) {
       const { id, reason } = event.Rejected;
@@ -205,7 +212,7 @@ export class Session {
       this.clockObservations.push({ delay: observation.delay_ns, at });
       if (update === "OriginChanged") {
         for (const sub of this.active.values()) {
-          sub.deliveryMs = undefined; sub.freshness = new FreshnessBaseline();
+          sub.deliveryMs = undefined; sub.deliveryBaseline = new DeliveryBaseline();
           for (const b of sub.bundles) if (b) { b.predictions = []; b.consumed = undefined; }
         }
       }
@@ -261,9 +268,9 @@ export class Session {
     sub.arrivedAt = arrivedAt; sub.version++;
     if (newContinuous) {
       const deliveredAt = consumerClock?.() ?? arrivedAt;
-      const elapsed = this.sampleAge(packet.timestamp, deliveredAt);
+      const elapsed = this.elapsedSince(packet.timestamp, deliveredAt);
       sub.deliveryMs = elapsed !== undefined && elapsed >= 0 ? elapsed : undefined;
-      sub.freshness.observe(sub.deliveryMs, deliveredAt, 1000 / publicationRate(sub.request), Number(this.clockEstimate(deliveredAt)?.delay ?? 0n) / 2e6);
+      sub.deliveryBaseline.observe(sub.deliveryMs, deliveredAt, 1000 / publicationRate(sub.request), Number(this.clockEstimate(deliveredAt)?.delay ?? 0n) / 2e6);
     }
     return packet;
   }

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { isolateSyntheticBrowser } from "./synthetic-browser.mjs";
 import { checkMetricMedians, checkFrameRefresh, checkFrameRate } from "./frame-refresh.mjs";
-import { checkFreshness } from "./freshness.mjs";
+import { checkSampleAge } from "./sample-age.mjs";
 import { checkProtocol } from "./protocol-browser.mjs";
 import { checkTrackingColors } from "./tracking-colors.mjs";
 import { checkRecording } from "./recording-browser.mjs";
@@ -50,8 +50,8 @@ try {
   await page.locator("#view-angle").selectOption("front");
   assert.equal(await page.locator("#status").textContent(), "Disconnected");
   assert.equal(await page.locator("#estimated-latency").textContent(), "—");
+  assert.equal(await page.locator("#sample-lag").textContent(), "—");
   assert.equal(await page.locator("#sample-age").textContent(), "—");
-  assert.equal(await page.locator("#freshness-age").textContent(), "—");
   assert.equal(await page.locator("#render-to-photon").inputValue(), "0");
   await page.screenshot({ path: output + "disconnected.png", fullPage: true });
   await page.getByRole("button", { name: "Connect" }).click();
@@ -66,11 +66,11 @@ try {
   await page.waitForFunction(() => document.querySelector("#poses").dataset.poseCount === "5" && document.querySelector("#poses").dataset.bodyJoints === "70");
   assert.match(await page.locator("#sample-summary").textContent(), /545 samples/);
   await page.waitForFunction(() => parseFloat(document.querySelector("#arrival-rate").textContent) > 40);
-  await page.waitForFunction(() => document.querySelector("#estimated-latency").textContent.endsWith(" ms") && [...document.querySelectorAll("#age-chart path")].some(path => path.getAttribute("d")?.includes("L")));
-  assert.deepEqual(await page.locator("#age-chart path").evaluateAll(paths => paths.map(path => path.getAttribute("d").includes("L"))), [true, false, true], "Synthetic poses/body have actual represented timestamps; input traces remain gaps");
-  assert.equal(await page.locator('#age-chart-tooltip [data-group="1"] .group-median').textContent(), "—");
-  assert.equal(await page.locator("#freshness .metric-label").textContent(), "SAMPLE FRESHNESS");
-  assert.equal(await page.locator(".metric").filter({ has: page.locator("#sample-age") }).locator(".metric-label").textContent(), "SAMPLE AGE");
+  await page.waitForFunction(() => document.querySelector("#estimated-latency").textContent.endsWith(" ms") && [...document.querySelectorAll("#lag-chart path")].some(path => path.getAttribute("d")?.includes("L")));
+  assert.deepEqual(await page.locator("#lag-chart path").evaluateAll(paths => paths.map(path => path.getAttribute("d").includes("L"))), [true, false, true], "Synthetic poses/body have actual represented timestamps; input traces remain gaps");
+  assert.equal(await page.locator('#lag-chart-tooltip [data-group="1"] .group-median').textContent(), "—");
+  assert.equal(await page.locator("#age-metric .metric-label").textContent(), "SAMPLE AGE");
+  assert.equal(await page.locator(".metric").filter({ has: page.locator("#sample-lag") }).locator(".metric-label").textContent(), "SAMPLE LAG");
   assert.equal(await page.locator(".metric").filter({ has: page.locator("#estimated-latency") }).locator(".metric-label").textContent(), "NETWORK LATENCY");
   assert.equal(await page.getByRole("heading", { name: "Transport details" }).count(), 0);
   const workspace = await page.locator(".workspace").boundingBox(), metrics = await page.locator(".metrics").boundingBox();
@@ -91,7 +91,7 @@ try {
   await checkAutomaticPublicationTiming(page);
   await checkFrameRefresh(page);
   await checkTrackingColors(page, output);
-  await checkFreshness(page, output);
+  await checkSampleAge(page, output);
   await checkMetricMedians(page);
   await checkXRVisualization(page);
   await checkEditor(page, output);
@@ -106,7 +106,7 @@ try {
   await page.screenshot({ path: output + "individual-joint.png", fullPage: true });
   for (const group of [0, 1, 2]) { await selectGroup(page, group); await page.locator('[data-action="stop"]').click(); }
   await page.waitForFunction(() => document.querySelector("#poses").dataset.bodyJoints === "0" && document.querySelector("#poses").dataset.poseCount === "0");
-  assert.equal(await page.locator("#sample-age").textContent(), "—", "No live samples means no sample age");
+  assert.equal(await page.locator("#sample-lag").textContent(), "—", "No live samples means no sample lag");
   await page.waitForFunction(() => document.querySelector("#estimated-latency").textContent.endsWith(" ms"));
   for (const group of [0, 1, 2]) { await selectGroup(page, group); await applySelected(page); }
   await page.waitForFunction(() => document.querySelector("#poses").dataset.bodyJoints === "1");

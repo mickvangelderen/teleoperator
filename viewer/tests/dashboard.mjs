@@ -79,14 +79,14 @@ try {
         receive(session, { tag: 5, id: group + 1 });
       }
       let sequence = 0;
-      const fixture = window.dashboardFixture = { session, ages: [20, 80], acquiredAges: [0, 0], missingTargets: [false, false], paused: false };
+      const fixture = window.dashboardFixture = { session, lags: [20, 80], acquiredAges: [0, 0], missingTargets: [false, false], paused: false };
       const publish = () => {
         const now = performance.now();
         for (const group of [0, 1]) {
           if (group === 1 && fixture.paused) continue;
           const bytes = new Uint8Array(25), view = new DataView(bytes.buffer);
           view.setUint32(0, group + 1, true); view.setBigUint64(4, BigInt(Math.round((now - fixture.acquiredAges[group]) * 1e6)), true);
-          view.setBigUint64(12, fixture.missingTargets[group] ? 0xffffffffffffffffn : BigInt(Math.round((now - fixture.ages[group]) * 1e6)), true); view.setUint32(20, sequence, true); bytes[24] = 1;
+          view.setBigUint64(12, fixture.missingTargets[group] ? 0xffffffffffffffffn : BigInt(Math.round((now - fixture.lags[group]) * 1e6)), true); view.setUint32(20, sequence, true); bytes[24] = 1;
           tracking(session, bytes, now);
           session.active.get(group + 1).arrivals = Array(group ? 20 : 60).fill(now);
         }
@@ -103,42 +103,42 @@ try {
   await page.waitForFunction(() => document.querySelector("#arrival-rate").textContent === "40.0 Hz");
   await page.waitForTimeout(2100);
   assert.equal(await page.locator("header #status").textContent(), "Connected");
-  const age = parseFloat(await page.locator("#sample-age").textContent());
-  assert.ok(age >= 50 && age < 85, `Input group age mean: ${age}`);
-  assert.equal(await page.locator("#age-chart path").count(), 2);
+  const lag = parseFloat(await page.locator("#sample-lag").textContent());
+  assert.ok(lag >= 50 && lag < 85, `Input group lag mean: ${lag}`);
+  assert.equal(await page.locator("#lag-chart path").count(), 2);
   assert.equal(await page.locator(".arrival-actual-line").count(), 3);
-  const ageColors = await page.locator("#age-chart path").evaluateAll(lines => lines.map(e => e.getAttribute("stroke")));
-  assert.equal(new Set(ageColors).size, 2);
-  assert.deepEqual(ageColors, (await page.locator(".arrival-actual-line").evaluateAll(lines => lines.map(e => e.getAttribute("stroke")))).slice(0, 2));
-  await page.locator("#age-metric").focus();
-  assert.equal(await page.locator("#age-chart-tooltip").isVisible(), true);
-  assert.match(await page.locator("#age-chart-tooltip").textContent(), /mean of available 2 s group medians/);
+  const lagColors = await page.locator("#lag-chart path").evaluateAll(lines => lines.map(e => e.getAttribute("stroke")));
+  assert.equal(new Set(lagColors).size, 2);
+  assert.deepEqual(lagColors, (await page.locator(".arrival-actual-line").evaluateAll(lines => lines.map(e => e.getAttribute("stroke")))).slice(0, 2));
+  await page.locator("#lag-metric").focus();
+  assert.equal(await page.locator("#lag-chart-tooltip").isVisible(), true);
+  assert.match(await page.locator("#lag-chart-tooltip").textContent(), /mean of available 2 s group medians/);
   await page.keyboard.press("Escape");
   await page.locator("header #connect").focus();
-  assert.equal(await page.locator("#freshness .metric-label").textContent(), "SAMPLE FRESHNESS");
+  assert.equal(await page.locator("#age-metric .metric-label").textContent(), "SAMPLE AGE");
   await page.evaluate(() => {
-    window.dashboardFixture.acquiredAges = [20, 20]; window.dashboardFixture.ages = [10, 10];
+    window.dashboardFixture.acquiredAges = [20, 20]; window.dashboardFixture.lags = [10, 10];
   });
   for (const delay of [5, 0, 30]) {
     await page.locator("#render-to-photon").fill(String(delay));
-    await page.waitForFunction(delay => window.frameMetrics.groups.slice(0, 2).every(g => Math.abs(g.age - g.freshness - (delay - 10)) < 0.00001), delay);
+    await page.waitForFunction(delay => window.frameMetrics.groups.slice(0, 2).every(g => Math.abs(g.lag - g.age - (delay - 10)) < 0.00001), delay);
     await page.waitForTimeout(2100);
-    const values = await page.evaluate(() => ({ freshness: parseFloat(document.querySelector("#freshness-age").textContent), age: parseFloat(document.querySelector("#sample-age").textContent) }));
-    assert.ok(Math.abs(values.age - values.freshness - (delay - 10)) < 0.1, `Actual displayed endpoints differ only by represented offset and photon delay: ${JSON.stringify(values)}`);
+    const values = await page.evaluate(() => ({ age: parseFloat(document.querySelector("#sample-age").textContent), lag: parseFloat(document.querySelector("#sample-lag").textContent) }));
+    assert.ok(Math.abs(values.lag - values.age - (delay - 10)) < 0.1, `Actual displayed endpoints differ only by represented offset and photon delay: ${JSON.stringify(values)}`);
   }
-  await page.locator("#freshness .metric-label").hover();
-  assert.match(await page.locator("#freshness-chart-tooltip").textContent(), /acquisition → use for frame computation/);
-  assert.match(await page.locator("#freshness-chart-tooltip").textContent(), /No render-to-photon delay/);
-  await page.screenshot({ path: fileURLToPath(new URL("../../.artifacts/viewer/dashboard/sample-freshness-tooltip.png", import.meta.url)) });
   await page.locator("#age-metric .metric-label").hover();
-  assert.match(await page.locator("#age-chart-tooltip").textContent(), /Effect time = frame computation time \+ render-to-photon delay/);
+  assert.match(await page.locator("#age-chart-tooltip").textContent(), /How much time passed between obtaining the sample and using it to compute the frame\./);
+  assert.match(await page.locator("#age-chart-tooltip").textContent(), /No render-to-photon delay/);
   await page.screenshot({ path: fileURLToPath(new URL("../../.artifacts/viewer/dashboard/sample-age-tooltip.png", import.meta.url)) });
+  await page.locator("#lag-metric .metric-label").hover();
+  assert.match(await page.locator("#lag-chart-tooltip").textContent(), /How far the time the sample represents falls behind the expected display time\./);
+  await page.screenshot({ path: fileURLToPath(new URL("../../.artifacts/viewer/dashboard/sample-lag-tooltip.png", import.meta.url)) });
   await page.evaluate(() => { window.dashboardFixture.missingTargets[1] = true; });
-  await page.waitForFunction(() => window.frameMetrics.groups[1].medianAge === undefined && Number.isFinite(window.frameMetrics.groups[1].medianFreshness));
-  assert.equal(await page.locator('#age-chart-tooltip [data-group="1"] .group-median').textContent(), "—");
-  assert.match(await page.locator('#freshness-chart-tooltip [data-group="1"] .group-median').textContent(), /ms$/);
+  await page.waitForFunction(() => window.frameMetrics.groups[1].medianLag === undefined && Number.isFinite(window.frameMetrics.groups[1].medianAge));
+  assert.equal(await page.locator('#lag-chart-tooltip [data-group="1"] .group-median').textContent(), "—");
+  assert.match(await page.locator('#age-chart-tooltip [data-group="1"] .group-median').textContent(), /ms$/);
   await page.locator("#render-to-photon").fill("0");
-  await page.evaluate(() => { window.dashboardFixture.missingTargets = [false, false]; window.dashboardFixture.acquiredAges = [0, 0]; window.dashboardFixture.ages = [20, 80]; });
+  await page.evaluate(() => { window.dashboardFixture.missingTargets = [false, false]; window.dashboardFixture.acquiredAges = [0, 0]; window.dashboardFixture.lags = [20, 80]; });
   await page.waitForTimeout(2100);
   await page.mouse.move(0, 0); await page.locator("header #connect").focus();
   const pulse = await page.evaluate(async () => {
@@ -147,7 +147,7 @@ try {
     const update = GroupMetrics.prototype.update, observed = [];
     GroupMetrics.prototype.update = function (session, now, photon) {
       const result = update.call(this, session, now, photon);
-      observed.push({ at: now, age: result.groups[0]?.age }); return result;
+      observed.push({ at: now, lag: result.groups[0]?.lag }); return result;
     };
     const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
     try {
@@ -157,40 +157,40 @@ try {
         if (performance.now() > deadline) throw new Error("Could not place the pulse within a graph bucket");
       } while (performance.now() % 100 >= 20);
       const fixture = window.dashboardFixture;
-      fixture.ages[0] = 600; fixture.publish();
+      fixture.lags[0] = 600; fixture.publish();
       await frame();
-      fixture.ages[0] = 20; fixture.publish();
+      fixture.lags[0] = 20; fixture.publish();
       await frame();
-      const high = observed.find(sample => sample.age > 500);
-      const recovered = high && observed.find(sample => sample.at > high.at && sample.age < 100);
+      const high = observed.find(sample => sample.lag > 500);
+      const recovered = high && observed.find(sample => sample.at > high.at && sample.lag < 100);
       return { high, recovered };
-    } finally { GroupMetrics.prototype.update = update; window.dashboardFixture.ages[0] = 20; }
+    } finally { GroupMetrics.prototype.update = update; window.dashboardFixture.lags[0] = 20; }
   });
-  assert.ok(pulse.high && pulse.recovered, "A one-frame source-age spike and recovery reached the dashboard");
+  assert.ok(pulse.high && pulse.recovered, "A one-frame sample lag spike and recovery reached the dashboard");
   assert.equal(Math.floor(pulse.high.at / 100), Math.floor(pulse.recovered.at / 100), "Spike and recovery share a graph bucket");
   await page.waitForTimeout(120);
-  assert.ok(parseFloat(await page.locator("#sample-age").textContent()) < 100, "A brief group spike does not replace the headline median");
-  assert.ok(await page.locator("#age-chart path").first().evaluate(el => /[ML][^,]+,4\.00/.test(el.getAttribute("d"))), "Raw age trace retains the spike");
-  await page.evaluate(() => { window.dashboardFixture.ages[0] = 20; window.dashboardFixture.paused = true; });
-  await page.waitForFunction(() => document.querySelector('#age-chart-tooltip [data-group="1"] .group-median').textContent === "—");
+  assert.ok(parseFloat(await page.locator("#sample-lag").textContent()) < 100, "A brief group spike does not replace the headline median");
+  assert.ok(await page.locator("#lag-chart path").first().evaluate(el => /[ML][^,]+,4\.00/.test(el.getAttribute("d"))), "Raw lag trace retains the spike");
+  await page.evaluate(() => { window.dashboardFixture.lags[0] = 20; window.dashboardFixture.paused = true; });
+  await page.waitForFunction(() => document.querySelector('#lag-chart-tooltip [data-group="1"] .group-median').textContent === "—");
   const available = await page.evaluate(() => ({
-    headline: document.querySelector("#sample-age").textContent,
-    known: document.querySelector('#age-chart-tooltip [data-group="0"] .group-median').textContent,
-    missing: document.querySelector('#age-chart-tooltip [data-group="1"] .group-note').textContent,
+    headline: document.querySelector("#sample-lag").textContent,
+    known: document.querySelector('#lag-chart-tooltip [data-group="0"] .group-median').textContent,
+    missing: document.querySelector('#lag-chart-tooltip [data-group="1"] .group-note').textContent,
   }));
   assert.equal(available.headline, available.known, "One missing group does not hide the known group median");
   assert.equal(available.missing, "Unavailable");
-  assert.ok((await page.locator("#age-chart path").first().getAttribute("d")).includes("L"), "Known group trace remains visible");
-  await page.locator("#age-metric .metric-label").hover();
-  assert.equal(await page.locator("#age-chart-tooltip").isVisible(), true);
-  assert.match(await page.locator('#age-chart-tooltip [data-group="0"] .group-label').textContent(), /Inputs/);
-  await page.locator("#age-chart-tooltip").hover();
-  assert.equal(await page.locator("#age-chart-tooltip").isVisible(), true);
+  assert.ok((await page.locator("#lag-chart path").first().getAttribute("d")).includes("L"), "Known group trace remains visible");
+  await page.locator("#lag-metric .metric-label").hover();
+  assert.equal(await page.locator("#lag-chart-tooltip").isVisible(), true);
+  assert.match(await page.locator('#lag-chart-tooltip [data-group="0"] .group-label').textContent(), /Inputs/);
+  await page.locator("#lag-chart-tooltip").hover();
+  assert.equal(await page.locator("#lag-chart-tooltip").isVisible(), true);
   await page.screenshot({ path: fileURLToPath(new URL("../../.artifacts/viewer/dashboard/available-median-tooltip.png", import.meta.url)) });
-  await page.evaluate(() => { window.dashboardFixture.ages[0] = -60; });
-  await page.waitForFunction(() => parseFloat(document.querySelector("#sample-age").textContent) < 0);
-  await page.evaluate(() => { window.dashboardFixture.paused = false; window.dashboardFixture.ages[0] = 20; });
-  await page.waitForFunction(() => document.querySelector("#sample-age").textContent.endsWith(" ms"));
+  await page.evaluate(() => { window.dashboardFixture.lags[0] = -60; });
+  await page.waitForFunction(() => parseFloat(document.querySelector("#sample-lag").textContent) < 0);
+  await page.evaluate(() => { window.dashboardFixture.paused = false; window.dashboardFixture.lags[0] = 20; });
+  await page.waitForFunction(() => document.querySelector("#sample-lag").textContent.endsWith(" ms"));
 
   const screenshots = fileURLToPath(new URL("../../.artifacts/viewer/dashboard/", import.meta.url));
   await mkdir(screenshots, { recursive: true });
@@ -253,7 +253,7 @@ try {
   await dialog.getByRole("button", { name: /Use default/ }).click();
   assert.equal(await dialog.getByLabel("Operator address").inputValue(), "http://127.0.0.1:1");
   assert.deepEqual(errors, []);
-  console.log("PASS: compact header/footer cleanup, keyboard/connection/error controls, 0 ms default, distinct sample freshness/effect age endpoints and photon delay, grouped age/arrival headlines and raw traces, missing-data behavior, 1440/800/390/320 px layouts");
+  console.log("PASS: compact header/footer cleanup, keyboard/connection/error controls, 0 ms default, distinct sample age and sample lag endpoints and photon delay, grouped lag/arrival headlines and raw traces, missing-data behavior, 1440/800/390/320 px layouts");
 } finally {
   try { await browser?.close(); } finally {
     if (server.exitCode === null && server.signalCode === null) server.kill("SIGTERM");

@@ -39,7 +39,7 @@ test("clock probes preserve captured timestamps, discard unmatched responses and
   s.retire(); assert.equal(s.clockEstimate(32000),undefined); assert.equal(s.requestClock(32_000),undefined);
 });
 
-test("network latency uses a two-second median of corrected probe round trips independently of sample age", () => {
+test("network latency uses a two-second median of corrected probe round trips independently of sample lag", () => {
   const s = session(), base = 9007199254740993n;
   const probe = (sent: number, received: number, serverReceive: number, serverSend: number) => {
     const request = s.requestClock(sent)!, response = Buffer.alloc(21);
@@ -74,16 +74,16 @@ test("network latency uses a two-second median of corrected probe round trips in
   assert.equal(s.latestNetworkLatency(5040),undefined);
 });
 
-test("sample age compares photon time with the actual prediction target and retains its sign", () => {
+test("sample lag compares photon time with the actual prediction target and retains its sign", () => {
   const s = session(), timestamp = 9007199254740993n;
   setClock(s, { offset: timestamp - 1_000_000_000n, delay: 10_000_000n, at: 1000 });
-  assert.equal(s.sampleAge(timestamp+25_000_000n,1005,20),0, "5 ms travel plus 20 ms display delay matches 25 ms prediction");
-  assert.equal(s.sampleAge(timestamp+25_000_000n,1007,20),2);
-  assert.equal(s.sampleAge(timestamp+25_000_000n,1002,20),-3, "A prediction ahead of photon time must not be clamped to zero");
-  assert.equal(s.sampleAge(timestamp+25_000_000n,1005,30),10, "Changing the display assumption changes age, not the fixed horizon");
-  assert.equal(s.sampleAge(timestamp+25_000_000n,1005,0),-20);
-  assert.equal(s.sampleAge(timestamp+25_000_000n,31_001,20),undefined);
-  s.retire(); assert.equal(s.sampleAge(timestamp+25_000_000n,1005,20),undefined);
+  assert.equal(s.sampleLag(timestamp+25_000_000n,1005,20),0, "5 ms travel plus 20 ms display delay matches 25 ms prediction");
+  assert.equal(s.sampleLag(timestamp+25_000_000n,1007,20),2);
+  assert.equal(s.sampleLag(timestamp+25_000_000n,1002,20),-3, "A prediction ahead of photon time must not be clamped to zero");
+  assert.equal(s.sampleLag(timestamp+25_000_000n,1005,30),10, "Changing the display assumption changes lag, not the fixed horizon");
+  assert.equal(s.sampleLag(timestamp+25_000_000n,1005,0),-20);
+  assert.equal(s.sampleLag(timestamp+25_000_000n,31_001,20),undefined);
+  s.retire(); assert.equal(s.sampleLag(timestamp+25_000_000n,1005,20),undefined);
 });
 
 test("publication delivery is enforced with one shared message envelope", () => {

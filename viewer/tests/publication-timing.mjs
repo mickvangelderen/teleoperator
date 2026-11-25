@@ -47,9 +47,9 @@ export async function checkPublicationTimingModel(page) {
           const target = publication + delay;
           const localRender = Number(target - clockOffset) / 1e6 - photon;
           const frameError = Math.abs((localRender - now) / (1000 / 60) - Math.round((localRender - now) / (1000 / 60))) * (1000 / 60);
-          const age = c.session.sampleAge(target, localRender, photon);
-          const signedAge = c.session.sampleAge(target + ns(3), localRender, photon);
-          frames.push({ at: now, photon, interval: String(interval), delay: Number(delay) / 1e6, frameError, age, signedAge });
+          const lag = c.session.sampleLag(target, localRender, photon);
+          const signedLag = c.session.sampleLag(target + ns(3), localRender, photon);
+          frames.push({ at: now, photon, interval: String(interval), delay: Number(delay) / 1e6, frameError, lag, signedLag });
         }
         c.close();
         results.push({ transit, frames });
@@ -64,8 +64,8 @@ export async function checkPublicationTimingModel(page) {
       assert.equal(frame.interval, "16666667");
       assert.ok(Math.abs(frame.delay - result.transit - 3 - frame.photon) < 0.001);
       assert.ok(frame.frameError < 0.001, JSON.stringify(frame));
-      assert.ok(Math.abs(frame.age) < 0.001);
-      assert.ok(Math.abs(frame.signedAge + 3) < 0.001, "Future predictions retain a negative sample age");
+      assert.ok(Math.abs(frame.lag) < 0.001);
+      assert.ok(Math.abs(frame.signedLag + 3) < 0.001, "Future predictions retain a negative sample lag");
       if (i) assert.ok(frame.at - result.frames[i - 1].at >= 1000);
     });
   }

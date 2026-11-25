@@ -19,7 +19,7 @@ import { Visualization } from "./visualization";
 import { RollingRate, TwoSecondMedian } from "./statistics";
 import { GroupMetrics } from "./group-metrics";
 import { groupLabel } from "./group-name";
-import { mountFreshnessIndicator } from "./freshness-view";
+import { mountSampleAge } from "./sample-age-view";
 import { groupColor, mountGroupLegend, mountSparkline, neutralColor } from "./sparkline";
 
 const icon = (name: "head" | "controller" | "body") => {
@@ -42,10 +42,10 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
     <div id="error" class="status-message" data-tone="error" role="alert" hidden></div>
     <p id="recording-status" class="recording-status" role="status" hidden></p>
     <section class="metrics" aria-label="Viewer metrics">
-      <viewer-metric id="freshness" label="SAMPLE FRESHNESS" value-id="freshness-age" unit="ms" precision="1"></viewer-metric>
+      <viewer-metric id="age-metric" label="SAMPLE AGE" value-id="sample-age" unit="ms" precision="1"></viewer-metric>
       <viewer-metric id="arrival-metric" label="ARRIVAL RATE" value-id="arrival-rate" unit="Hz" precision="1"></viewer-metric>
       <viewer-metric id="latency-metric" label="NETWORK LATENCY" value-id="estimated-latency" unit="ms" precision="2"></viewer-metric>
-      <viewer-metric id="age-metric" label="SAMPLE AGE" value-id="sample-age" unit="ms" precision="2"></viewer-metric>
+      <viewer-metric id="lag-metric" label="SAMPLE LAG" value-id="sample-lag" unit="ms" precision="2"></viewer-metric>
       <viewer-metric id="frame-metric" label="VIEWER FRAME RATE" value-id="frame-rate" unit="fps" precision="0"></viewer-metric>
     </section>
     <section class="panel workspace">
@@ -100,7 +100,7 @@ const animate = (frameTime: number) => {
   const bodyFacing = preferBodyFrame && !rest;
   const subscriptions = [...(session?.active.values() ?? [])];
   const overlappingGroups = new Set(subscriptions.map(s => s.request.group)).size < subscriptions.length;
-  const lateGenerations = new Set(current.freshness.streams.filter(stream => stream.status === "Late" || stream.status === "Stalled").map(stream => stream.generation));
+  const lateGenerations = new Set(current.deliveryHealth.streams.filter(stream => stream.status === "Late" || stream.status === "Stalled").map(stream => stream.generation));
   const key = `${[...lateGenerations]}:${rest}:${bodyFacing}:${overlappingGroups ? session?.consumptionTime : ""}:` + subscriptions.map(s => `${s.generation}:${s.version}:` + s.bundles.map((_, i) => { const p = selectedBundle(s, i)?.packet; return `${p?.timestamp}:${p?.predictedFor}:${staleBundle(s, i, now)}`; }).join(",")).join(";");
   if (session !== spatialSession || key !== spatialKey) {
     spatialSession = session;
@@ -108,7 +108,7 @@ const animate = (frameTime: number) => {
     trackingView = spatialFrames(session, now, rest, lateGenerations, bodyFacing);
   }
   const activeView = visualization.update(session, trackingView.values, now);
-  if (activeView === "spatial") spatial?.update(trackingView.poses, trackingView.sources, !rest && (current.freshness.status === "Late" || current.freshness.status === "Stalled"), trackingView.body, trackingView.hierarchy, trackingView.bodyMesh);
+  if (activeView === "spatial") spatial?.update(trackingView.poses, trackingView.sources, !rest && (current.deliveryHealth.status === "Late" || current.deliveryHealth.status === "Stalled"), trackingView.body, trackingView.hierarchy, trackingView.bodyMesh);
   const started = profiler.begin();
   try { renderState(current, trackingView, now); } finally { profiler.end("ui", started); }
   if (activeView === "spatial") spatial?.renderFrame();
@@ -117,13 +117,13 @@ const animate = (frameTime: number) => {
 };
 let frame = requestAnimationFrame(animate);
 const performancePanel = mountPerformancePanel(element("performance"));
-const freshnessIndicator = mountFreshnessIndicator(element<MetricDisplay>("freshness"));
+const sampleAgeIndicator = mountSampleAge(element<MetricDisplay>("age-metric"));
 const arrivalChart = mountSparkline(element("arrival-metric"), "arrival-chart", "Message arrivals per second by group.\nHeadline: mean of 2 s group medians, continuous dynamic groups only.\nSolid: actual. Dashed: requested.");
 const arrivalGroups = mountGroupLegend(arrivalChart.tooltip, "Hz");
 const latencyChart = mountSparkline(element("latency-metric"), "latency-chart", "Estimated one-way latency.\nHeadline: 2 s median.");
 const frameChart = mountSparkline(element("frame-metric"), "frame-chart", "Frames rendered per second.\nHeadline: 2 s median.");
-const ageChart = mountSparkline(element("age-metric"), "age-chart", "Sample time (actual prediction target) → estimated effect time.\nEffect time = frame computation time + render-to-photon delay.\nHeadline: mean of available 2 s group medians, equally weighted.\nUnavailable groups are excluded.\nMissing actual sample times stay unavailable. Negative means the sample time is ahead of the estimated effect.");
-const ageGroups = mountGroupLegend(ageChart.tooltip, "ms", 2);
+const lagChart = mountSparkline(element("lag-metric"), "lag-chart", "How far the time the sample represents falls behind the expected display time.\nExpected display time = frame computation time + render-to-photon delay.\nHeadline: mean of available 2 s group medians, equally weighted.\nUnavailable groups are excluded.\nMissing actual sample times stay unavailable. Negative means the sample represents a time ahead of expected display.");
+const lagGroups = mountGroupLegend(lagChart.tooltip, "ms", 2);
 let metricSession: Session | undefined;
 void import("./spatial").then(({ SpatialView }) => {
   spatial = new SpatialView(element("poses"), setGraphicsStatus);
@@ -136,7 +136,7 @@ void import("./spatial").then(({ SpatialView }) => {
 function renderState(state: State, view: ReturnType<typeof spatialFrames>, now: number) {
   if (metricSession !== state.session) {
     metricSession = state.session;
-    for (const chart of [freshnessIndicator, arrivalChart, latencyChart, ageChart]) chart.reset();
+    for (const chart of [sampleAgeIndicator, arrivalChart, latencyChart, lagChart]) chart.reset();
     latencyMedian.reset();
   }
   text("graphics-status", graphicsStatus);
@@ -171,17 +171,17 @@ function renderState(state: State, view: ReturnType<typeof spatialFrames>, now: 
   }
   if (session?.capabilities && mountedSession !== session) mountCapabilities(session);
   const metrics = groupMetrics.update(session, now, renderToPhotonMs);
-  freshnessIndicator.update(metrics.groups, state.freshness, session?.capabilities);
+  sampleAgeIndicator.update(metrics.groups, state.deliveryHealth, session?.capabilities);
   element<MetricDisplay>("arrival-metric").update(metrics.arrival);
   arrivalGroups(metrics.groups.map(g => ({ ...g, label: groupLabel(session?.capabilities, g.group), value: g.medianArrival })));
   arrivalChart.update(metrics.groups.flatMap(group => [
     ...group.requested === undefined ? [] : [{ key: `${group.key}:requested`, value: group.requested, color: groupColor(group.group), dashed: true, className: "arrival-requested-line" }],
     { key: `${group.key}:actual`, value: group.arrival, color: groupColor(group.group), className: "arrival-actual-line" },
   ]), now);
-  element<MetricDisplay>("age-metric").update(metrics.age);
-  const ageMetrics = metrics.groups.filter(group => group.continuous);
-  ageGroups(ageMetrics.map(g => ({ ...g, label: groupLabel(session?.capabilities, g.group), value: g.medianAge })));
-  ageChart.update(ageMetrics.map(group => ({ key: group.key, value: group.age, color: groupColor(group.group), peak: true })), now);
+  element<MetricDisplay>("lag-metric").update(metrics.lag);
+  const lagMetrics = metrics.groups.filter(group => group.continuous);
+  lagGroups(lagMetrics.map(g => ({ ...g, label: groupLabel(session?.capabilities, g.group), value: g.medianLag })));
+  lagChart.update(lagMetrics.map(group => ({ key: group.key, value: group.lag, color: groupColor(group.group), peak: true })), now);
   const latency = session?.latestNetworkLatency(now);
   const displayedLatency = latencyMedian.update(latency, now);
   element<MetricDisplay>("latency-metric").update(displayedLatency);
