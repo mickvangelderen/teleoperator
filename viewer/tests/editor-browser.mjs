@@ -75,13 +75,13 @@ export async function checkEditor(page, output) {
       return send.call(this, request);
     };
   });
-  await editor.locator('[data-field="rate"]').fill("29");
+  await editor.locator('[data-field="rate"]').fill("25");
   await editor.locator('[data-field="delivery"]').selectOption("1");
   await applySelected(page);
   await page.waitForFunction(() => !!document.querySelector("subscription-editor").model.entries.find(e => e.error));
   const rejected = await selectedEntry(page);
   assert.equal(rejected.activeId, replaced.activeId);
-  assert.equal(rejected.delivery, 2); assert.equal(rejected.draftRate, 29);
+  assert.equal(rejected.delivery, 2); assert.equal(rejected.draftRate, 25);
   assert.match(rejected.error, /group/i);
   await page.waitForTimeout(150);
   assert((await selectedEntry(page)).packets > rejected.packets);
