@@ -44,7 +44,7 @@ export async function checkProtocol(page) {
       await wait(()=>reliable.readyState==="open"&&unreliable.readyState==="open","channels");
       send(session.start());await wait(()=>session.phase==="ready","discovery");
       const c=session.capabilities, rest=c.skeletons[0].joints[1].rest_pose_sample, group=c.descriptors[rest].group;
-      const binding={descriptor:rest,format:10,space:c.descriptors[rest].spaces[0]}, counts=[];
+      const binding={descriptor:rest,format:10,space:c.descriptors[rest].spaces[0]}, restSubscriptions=[];
       for(const delivery of [1,2])for(const changed of [false,true]){
         const id=session.allocateId(),request={id,group,delivery,...timing(50,7_000_000n,25_000_000n),sequenceNumberFormat:changed?2:null,bundles:changed?[[],[binding]]:[[binding]]};
         dropAcks=changed;
@@ -59,7 +59,9 @@ export async function checkProtocol(page) {
           await pause(100);
           if(sub.packets!==settled||sub.bundles[1]!==retained)throw new Error("Timing update reset acknowledged state");
         }
-        counts.push({delivery,changed,packets:sub.packets,prediction:sub.packet.predictedFor,acquisition:String(sub.packet.timestamp)});
+        restSubscriptions.push(entries.map(({packet}) => ({
+          acquiredAt: packet.timestamp, predictedFor: packet.predictedFor, pose: packet.bundles[changed ? 1 : 0][0],
+        })));
         send(session.stop(id));await wait(()=>!session.stopping.has(id),"unsubscribe");
       }
       // Continuous bundle 0 keeps publishing while ACKed bundle 1 is omitted.
@@ -67,7 +69,9 @@ export async function checkProtocol(page) {
       send(session.request(mixed));await wait(()=>session.active.get(mixedId)?.packets>=5,"sparse rest stream");
       const mixedSub=session.active.get(mixedId), all=wirePublications.get(mixedId), retained=mixedSub.bundles[1];
       if(!all.some(e=>e.packet.bundles[1]===null)||!retained)throw new Error("Acknowledged bundle was not omitted");
-      const old=all.find(e=>e.packet.bundles[1]!==null);
+      const old=all.find(e=>e.packet.sequenceNumber===retained.packet.sequenceNumber);
+      if(!old || retained.packet.timestamp!==old.packet.timestamp || retained.packet.timestamp>=mixedSub.packet.timestamp)
+        throw new Error("The omitted rest bundle must retain its own acquisition time");
       session.unreliable(old.bytes,performance.now());
       const duplicateAck=session.takeAcknowledgments();
       if(duplicateAck.length!==1||mixedSub.bundles[1]!==retained)throw new Error("Delayed actual packet changed retained state or lost ACK");
@@ -88,11 +92,22 @@ export async function checkProtocol(page) {
       for(let i=0;i<5;i++){unreliable.send(session.requestClock(performance.now()));await pause(250);}
       await wait(()=>!!session.clockEstimate(performance.now()),"clock alignment");
       send(session.stop(id));await wait(()=>!session.stopping.has(id),"final unsubscribe");
-      return {counts,clock:!!session.clockEstimate(performance.now()),capabilityMessages,acks,errors};
+      return {restSubscriptions,clock:!!session.clockEstimate(performance.now()),capabilityMessages,acks,errors};
     }finally{pc.close();session.retire();}
   });
-  for(const item of results.counts){assert.equal(item.prediction,null,"Rest geometry has no actual target");assert.ok(item.packets>=3);}
-  assert.equal(new Set(results.counts.map(item=>item.acquisition)).size,1,"Cached rest acquisitions retain their timestamp");
+  const restPose = results.restSubscriptions[0][0].pose;
+  let previousRequestEnd = -1n;
+  for (const publications of results.restSubscriptions) {
+    assert.ok(publications.length >= 3);
+    for (const packet of publications) {
+      assert.deepEqual(packet.pose, restPose, "Reading the retained synthetic skeleton preserves its geometry");
+      assert.equal(packet.predictedFor, null, "Rest geometry has no actual target");
+      assert.ok(packet.acquiredAt > previousRequestEnd, "A new subscription acquires the current definition");
+    }
+    const acquisitions = publications.map(packet => packet.acquiredAt);
+    assert.equal(new Set(acquisitions).size, acquisitions.length, "Each scheduled source read has its own acquisition time");
+    previousRequestEnd = acquisitions.reduce((latest, stamp) => stamp > latest ? stamp : latest);
+  }
   assert.equal(results.capabilityMessages.length,1);assert.ok(results.capabilityMessages[0]>16384);
   assert.ok(results.acks.some(a=>a.dropped));assert.ok(results.acks.some(a=>!a.dropped));
   assert.equal(results.clock,true);assert.deepEqual(results.errors,[]);
