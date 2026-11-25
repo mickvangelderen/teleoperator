@@ -63,15 +63,26 @@ export async function checkEditor(page, output) {
   assert.notEqual(replaced.activeId, original.activeId);
   assert.equal(await page.evaluate(id => document.querySelector("subscription-editor").model.port.session.active.has(id), original.activeId), false);
 
-  // Real admission rejection: the synthetic server caps publication at 200 Hz.
-  await editor.locator('[data-field="rate"]').fill("500");
+  // Request an unadvertised group on the wire to exercise a real server rejection.
+  await page.evaluate(() => {
+    const absentGroup = document.querySelector("subscription-editor").model.capabilities.groups.length;
+    const send = RTCDataChannel.prototype.send;
+    RTCDataChannel.prototype.send = function (data) {
+      if (!(data instanceof Uint8Array) || data[0] !== 4) return send.call(this, data);
+      RTCDataChannel.prototype.send = send;
+      const request = data.slice();
+      new DataView(request.buffer).setUint32(5, absentGroup, true);
+      return send.call(this, request);
+    };
+  });
+  await editor.locator('[data-field="rate"]').fill("29");
   await editor.locator('[data-field="delivery"]').selectOption("1");
   await applySelected(page);
   await page.waitForFunction(() => !!document.querySelector("subscription-editor").model.entries.find(e => e.error));
   const rejected = await selectedEntry(page);
   assert.equal(rejected.activeId, replaced.activeId);
-  assert.equal(rejected.delivery, 2); assert.equal(rejected.draftRate, 500);
-  assert.match(rejected.error, /rate|interval/i);
+  assert.equal(rejected.delivery, 2); assert.equal(rejected.draftRate, 29);
+  assert.match(rejected.error, /group/i);
   await page.waitForTimeout(150);
   assert((await selectedEntry(page)).packets > rejected.packets);
   await editor.locator('[data-action="discard"]').click();
