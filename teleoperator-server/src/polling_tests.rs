@@ -590,3 +590,53 @@ fn stale_encoding_cannot_publish_or_end_a_changed_subscription() {
         assert!(peer.session().active.contains_key(&1));
     }
 }
+
+#[test]
+fn fifo_native_observations_supersede_old_values_and_preserve_the_following_acquisition() {
+    let connection = PollingDomain::default().establish(|| {});
+    let mut peer = peer();
+    let first = subscribe(&mut peer, 1, 2, 20 * MS, 100 * MS);
+    let request = Request {
+        bundles: vec![vec![], first.request.bundles[0].clone()],
+        ..first.request
+    };
+    let at = 100 * MS;
+    peer.receive(Channel::Reliable, &encode(&Message::Subscribe(request)), at)
+        .unwrap();
+    let accepted = peer.prepare(at).unwrap().unwrap();
+    peer.submitted(accepted.token, true).unwrap();
+    let sub = peer.session().active[&1].clone();
+    let mut poll = PollingLoop::default();
+    poll.insert(1, &sub, &connection);
+    let sample = |at| {
+        Ok(EncodedAcquisition {
+            number: at,
+            acquired_at: at,
+            predicted_for: None,
+            bundles: vec![vec![], vec![0]],
+        })
+    };
+    let mut plan = poll.plan();
+    let q = query(&mut poll, &mut plan, at);
+    poll.complete(q, sample(at), at);
+
+    // The old sample is still ready when the next physical read finishes.
+    let next = at + 20 * MS;
+    let mut plan = poll.plan();
+    let q = query(&mut poll, &mut plan, next);
+    let encoding = poll.acquired(q, next, next).unwrap();
+    // The FIFO encoder sees press/release events before encoding the final snapshot.
+    for value in [1, 0] {
+        sub.publication
+            .lock()
+            .unwrap()
+            .observe_values(&[vec![], vec![value]]);
+    }
+    assert!(peer.prepare(next).unwrap().is_none());
+    encoding.finish(sample(next));
+    let send = peer.prepare(next).unwrap().unwrap();
+    let packet =
+        decode_publication(&send.bytes, &peer.session().capabilities, &sub.request).unwrap();
+    assert_eq!(packet.acquired_at, next);
+    assert!(packet.bundles[1].is_some());
+}

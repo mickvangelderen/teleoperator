@@ -92,6 +92,7 @@ impl PublicationState {
     }
     /// Native events can supersede an ACK state within one acquisition poll.
     /// Preserve these revisions without publishing intermediate physical samples.
+    /// A deferred encoder applies native events and completions in source order.
     pub fn observe_values(&mut self, bundles: &[Vec<u8>]) {
         if bundles.len() != self.states.len() {
             self.error = Some("Invalid observation bundle count".into());
@@ -99,7 +100,10 @@ impl PublicationState {
         }
         self.compare_values(bundles);
         self.intermediate_values = Some(bundles.to_vec());
-        self.invalidate_acquisition();
+        // Retire the preceding ready bytes. The acquisition following these
+        // events still belongs to the same source and schedule generation.
+        self.available = false;
+        self.ready = None;
     }
     fn compare_values(&mut self, bundles: &[Vec<u8>]) {
         let previous = self
