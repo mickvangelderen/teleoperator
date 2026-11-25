@@ -57,7 +57,7 @@ class WheelTests(unittest.TestCase):
             self.assertEqual(event.kind, "publication")
             self.assertEqual(event.bundles[0].values, poses)
             self.assertEqual(event.bundles[0].acquired_at, server_time)
-            self.assertIsNone(event.bundles[0].represented_age(server_time))
+            self.assertIsNone(event.bundles[0].sample_lag(server_time))
             self.assertEqual(event.bundles[1].values, (counter,))
             self.assertTrue(transmit(client, server, 121, server_time + 20))
             target = server_time + 12_000_000
@@ -67,6 +67,8 @@ class WheelTests(unittest.TestCase):
             client.select(req.id, target)
             selected = client.poll()[0].bundles
             self.assertEqual(selected[0].predicted_for, target)
+            self.assertEqual(selected[0].sample_lag(target - 5), -5)
+            self.assertEqual(selected[0].sample_lag(target + 5), 5)
             self.assertEqual(selected[1].acquired_at, server_time)
             self.assertIsNone(selected[1].predicted_for)
             client.update_schedule(req.id, Timing(10_000_000, 7, 200))

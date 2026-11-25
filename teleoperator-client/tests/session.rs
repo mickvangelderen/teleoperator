@@ -98,7 +98,7 @@ fn replacement_keeps_old_reliable_data_suppresses_acks_and_handles_separate_term
     assert_eq!(s.next_send(), None);
     let retained = s.selected(1, None).unwrap();
     assert_eq!(retained[1].as_ref().unwrap().counter_deltas, vec![Some(3)]);
-    assert_eq!(retained[1].as_ref().unwrap().represented_age(115), None);
+    assert_eq!(retained[1].as_ref().unwrap().sample_lag(115), None);
     control(
         &mut s,
         Message::Rejected {
@@ -144,7 +144,7 @@ fn window_across_omissions_wrap_reordering_and_duplicate_acks() {
     let retained = s.selected(1, None).unwrap();
     assert_eq!(retained[1].as_ref().unwrap().acquired_at, 100);
     assert_eq!(retained[1].as_ref().unwrap().predicted_for, Some(200));
-    assert_eq!(retained[1].as_ref().unwrap().represented_age(195), Some(-5));
+    assert_eq!(retained[1].as_ref().unwrap().sample_lag(195), Some(-5));
     packet(&mut s, Unreliable, 0, 105, Some(3), Some(205));
     let bundles = s.selected(1, None).unwrap();
     assert_eq!(bundles[0].as_ref().unwrap().position, 65537);

@@ -85,7 +85,12 @@ class Observation:
     values: tuple[Sample, ...]
     counter_deltas: tuple[int | None, ...]
 
-    def represented_age(self, effect_at: int) -> int | None:
+    def sample_lag(self, effect_at: int) -> int | None:
+        """Signed nanoseconds by which represented time trails the expected display time.
+
+        For motor control, effect_at is when the commanded output is expected to
+        take effect. Both instants use the server clock.
+        """
         return None if self.predicted_for is None else effect_at - self.predicted_for
 
 

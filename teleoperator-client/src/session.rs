@@ -40,8 +40,10 @@ pub struct ReceivedBundle {
 }
 
 impl ReceivedBundle {
-    /// Signed age at an effect instant expressed in the server clock.
-    pub fn represented_age(&self, effect_at: u64) -> Option<i128> {
+    /// Signed nanoseconds by which the represented sample time trails the expected
+    /// display time. For motor control, `effect_at` is when the commanded output
+    /// is expected to take effect. Both instants use the server clock.
+    pub fn sample_lag(&self, effect_at: u64) -> Option<i128> {
         self.predicted_for
             .map(|target| i128::from(effect_at) - i128::from(target))
     }
