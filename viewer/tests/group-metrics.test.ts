@@ -4,7 +4,7 @@ import { GroupMetrics } from "../src/group-metrics";
 import { groupLabel } from "../src/group-name";
 import { Session } from "./session-fixture";
 import type { Request, Packet } from "../src/protocol";
-import { timing } from "../src/protocol";
+import { NON_MAX, timing } from "../src/protocol";
 import { setClock } from "./clock-fixture";
 
 const ns = (ms: number) => BigInt(Math.round(ms * 1e6));
@@ -42,6 +42,74 @@ test("group summaries include inputs and give groups equal weight despite sample
   assert.deepEqual(result.groups.map(g => [g.lag, g.arrival]), [[20, 80], [40, 40]]);
   assert.equal(result.lag, 30); assert.equal(result.arrival, 60);
   assert.ok(Math.abs(result.groups[0].requested! - 120) < 0.001, "Requested message rates sum within the group too");
+});
+
+test("miss percentage pools observed subscription deadlines across groups at different rates", () => {
+  const s = session(), metrics = new GroupMetrics();
+  subscribe(s, 1, 0, false, 70); s.changeSchedule(1, timing(50));
+  subscribe(s, 2, 1); s.changeSchedule(2, timing(25));
+  subscribe(s, 3, 2); // Rest and on-change streams never contribute a deadline.
+  subscribe(s, 4, 1, true);
+  const dropped = new Set([10, 28, 90]);
+  let result;
+  for (let frame = 0; frame <= 201; frame++) {
+    const now = 1200 + frame * 10;
+    if (frame % 2 === 0 && !dropped.has(frame)) sample(s, 1, now - 1, now);
+    if (frame % 4 === 0) sample(s, 2, now - 2, now, null);
+    s.consume(now);
+    result = metrics.update(s, now);
+    if (frame < 2) assert.equal(result.missRate, undefined, "No observed deadline yet");
+    if (frame === 9) assert.equal(result.missRate, 0, "Intentional 100 Hz frame reuses contribute no misses");
+  }
+  assert.deepEqual(result!.groups.map(g => g.missRate), [3, 0, undefined]);
+  assert.equal(result!.missRate, 2, "Three misses out of 100 + 50 due updates, independent of binding count");
+  s.stop(2);
+  assert.equal(metrics.update(s, 3210).missRate, 3, "Three missed of the remaining 100 expected updates");
+
+  subscribe(s, 1, 0); s.consume(3220);
+  assert.equal(metrics.update(s, 3220).missRate, undefined, "A replacement starts its own observation window");
+});
+
+test("a fresh publication arriving just after every intended frame misses every deadline", () => {
+  for (const jitter of [-0.1, 0.1]) for (const late of [false, true]) {
+    const s = session(), metrics = new GroupMetrics();
+    subscribe(s, 1, 1); s.changeSchedule(1, timing(100));
+    const deliver = (deadline: number, at: number) => {
+      const bytes = Buffer.alloc(21);
+      bytes.writeUInt32LE(1); bytes.writeBigUInt64LE(ns(deadline - 1), 4); bytes.writeBigUInt64LE(NON_MAX, 12);
+      bytes[20] = (deadline / 10) % 2;
+      assert.ok(s.tracking(bytes, at));
+    };
+    s.consume(90); metrics.update(s, 90);
+    deliver(90, 90.2);
+    for (const deadline of [100, 110, 120, 130]) {
+      const now = deadline + jitter;
+      if (!late) deliver(deadline, now - 0.2);
+      s.consume(now);
+      const result = metrics.update(s, now);
+      assert.equal(s.active.get(1)!.bundles[0]!.packet.timestamp, ns(deadline - (late ? 11 : 1)));
+      if (deadline > 100) assert.equal(result.missRate, late ? 100 : 0);
+      if (late) deliver(deadline, now + 0.2);
+    }
+    s.retire();
+  }
+});
+
+test("overlapping subscriptions in a group pool their own deadlines and use the selected prediction", () => {
+  const s = session(), metrics = new GroupMetrics(), slow = subscribe(s, 1, 0);
+  s.changeSchedule(1, timing(50)); subscribe(s, 2, 0); s.changeSchedule(2, timing(100));
+  sample(s, 1, 999, 1000); const old = slow.bundles[0]!;
+  let result;
+  for (const now of [1000, 1010, 1020, 1030]) {
+    sample(s, 2, now - 1, now);
+    if (now === 1020) {
+      sample(s, 1, 1019, 1020);
+      slow.bundles[0]!.consumed = old;
+    }
+    s.consume(now); result = metrics.update(s, now);
+  }
+  assert.equal(result!.groups[0].missRate, 100 / 3, "The slow stream missed once; the fast stream hit both observed deadlines");
+  assert.equal(result!.missRate, result!.groups[0].missRate);
 });
 
 test("headline is the mean of group averages, while raw traces retain staggered spikes", () => {
@@ -133,7 +201,7 @@ test("replacement, membership changes and disconnect reset only the affected gro
   subscribe(s, 3, 0); result = metrics.update(s, 1200); assert.equal(result.lag, 40 / 3, "The available group retains its history when a member of another group is missing");
   s.stop(3); result = metrics.update(s, 1200); assert.equal(result.groups[0].averageLag, 10);
   s.stop(1); assert.equal(metrics.update(s, 1200).groups.length, 1);
-  s.retire(); assert.deepEqual(metrics.update(s, 1201), { groups: [], arrival: undefined, lag: undefined });
+  s.retire(); assert.deepEqual(metrics.update(s, 1201), { groups: [], arrival: undefined, lag: undefined, missRate: undefined });
 });
 
 

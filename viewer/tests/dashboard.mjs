@@ -50,6 +50,7 @@ try {
   assert.equal(await dialog.isVisible(), true);
   assert.equal(await dialog.getByLabel("Operator address").inputValue(), "http://127.0.0.1:1");
   assert.equal(await page.locator("header #status").textContent(), "Disconnected");
+  assert.equal(await page.locator("#sample-miss-rate").textContent(), "—");
   assert.equal(await page.locator("#render-to-photon").inputValue(), "0");
   await page.keyboard.press("Tab");
   assert.equal(await dialog.getByRole("button", { name: "Close operator picker" }).evaluate(el => el === document.activeElement), true);
@@ -111,6 +112,13 @@ try {
   assert.equal(await page.locator(".arrival-actual-line").count(), 3);
   const lagColors = await page.locator("#lag-chart path").evaluateAll(lines => lines.map(e => e.getAttribute("stroke")));
   assert.equal(new Set(lagColors).size, 2);
+  assert.deepEqual(await page.locator("#miss-chart path").evaluateAll(lines => lines.map(line => line.getAttribute("stroke"))), lagColors);
+  await page.locator("#miss-metric").focus();
+  assert.equal(await page.locator("#miss-chart-tooltip").isVisible(), true);
+  assert.match(await page.locator("#miss-chart-tooltip").textContent(), /last 60 s/);
+  assert.match(await page.locator("#miss-chart-tooltip").textContent(), /divides all misses by all expected updates/);
+  assert.equal(await page.locator("#miss-chart-tooltip .group-value").count(), 2);
+  assert.match(await page.locator("#sample-miss-rate").textContent(), /^\d+\.\d %$/);
   assert.deepEqual(lagColors, (await page.locator(".arrival-actual-line").evaluateAll(lines => lines.map(e => e.getAttribute("stroke")))).slice(0, 2));
   await page.locator("#lag-metric").focus();
   assert.equal(await page.locator("#lag-chart-tooltip").isVisible(), true);
@@ -173,8 +181,14 @@ try {
   await page.waitForTimeout(120);
   assert.ok(parseFloat(await page.locator("#sample-lag").textContent()) < 100, "The two-second headline average smooths a single-frame spike");
   assert.ok(await page.locator("#lag-chart path").first().evaluate(el => /[ML][^,]+,4\.00/.test(el.getAttribute("d"))), "Raw lag trace retains the spike");
-  await page.evaluate(() => { window.dashboardFixture.lags[0] = 20; window.dashboardFixture.paused = true; });
+  const beforePause = await page.evaluate(() => {
+    window.dashboardFixture.lags[0] = 20; window.dashboardFixture.paused = true;
+    return window.frameMetrics.groups[1].missRate;
+  });
   await page.waitForFunction(() => document.querySelector('#lag-chart-tooltip [data-group="1"] .group-value').textContent === "—");
+  await page.waitForFunction(before => window.frameMetrics.groups[1].missRate > before, beforePause);
+  assert.match(await page.locator('#miss-chart-tooltip [data-group="1"] .group-value').textContent(), /^\d+\.\d %$/);
+  assert.match(await page.locator("#miss-chart path").last().getAttribute("d"), /L/);
   const available = await page.evaluate(() => ({
     headline: document.querySelector("#sample-lag").textContent,
     known: document.querySelector('#lag-chart-tooltip [data-group="0"] .group-value').textContent,
@@ -220,6 +234,8 @@ try {
   }
   await page.locator("header #connect").click();
   await page.waitForFunction(() => document.querySelector("#status").textContent === "Disconnected");
+  assert.equal(await page.locator("#sample-miss-rate").textContent(), "—");
+  assert.equal(await page.locator("#miss-chart path").count(), 0);
   await page.evaluate(() => window.restoreDashboard());
   await page.route("**/api/offer", route => route.fulfill({ status: 503, body: "Test unavailable" }));
   await page.route("**/api/health", route => route.fulfill({ json: { source: "test" } }));

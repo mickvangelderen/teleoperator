@@ -6,8 +6,8 @@ export async function checkSampleAge(page, output) {
   const threshold = await page.locator("#delivery-health-detail").textContent();
   assert.match(threshold, /^Delivery: fresh · \d+\.\d ms · late above \d+\.\d ms$/);
   assert.equal(await page.locator("#age-chart > :not(path)").count(), 0, "The inline graph has no axes or labels");
-  assert.equal(await page.locator(".metric").count(), 5);
-  assert.equal(await page.locator(".metric-chart").count(), 5);
+  assert.equal(await page.locator(".metric").count(), 6);
+  assert.equal(await page.locator(".metric-chart").count(), 6);
   assert.equal(await page.locator(".metrics #status").count(), 0);
   assert.equal(await page.locator(".arrival-requested-line").count(), 3, "On-change groups have no requested cadence line");
   assert.equal(await page.locator(".metric").last().getAttribute("id"), "frame-metric");

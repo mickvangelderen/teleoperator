@@ -6,8 +6,9 @@ export class Latest<T> {
   take(): T | null { const value = this.pending; this.pending = null; if (value !== null) this.consumed++; return value; }
 }
 
-// Sum of values in (now - 1000 ms, now], including partial startup windows.
+// Sum of values in (now - windowMs, now], including partial startup windows.
 export class RollingRate {
+  constructor(private readonly windowMs = 1000) {}
   private samples: { at: number; value: number }[] = [];
   private first = 0;
   private total = 0;
@@ -17,9 +18,9 @@ export class RollingRate {
     this.total += value;
   }
   rate(now: number) {
-    while (this.first < this.samples.length && this.samples[this.first].at <= now - 1000)
+    while (this.first < this.samples.length && this.samples[this.first].at <= now - this.windowMs)
       this.total -= this.samples[this.first++].value;
-    if (this.first > 512 || this.first === this.samples.length) {
+    if (this.first > 512 || (this.first > 0 && this.first === this.samples.length)) {
       this.samples = this.samples.slice(this.first); this.first = 0;
     }
     return this.total;

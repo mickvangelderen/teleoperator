@@ -3,13 +3,15 @@ import { selectedBundle } from "./session";
 import type { Session, Subscription } from "./session";
 import { TwoSecondAverage } from "./statistics";
 import { staleBundle } from "./tracking-view";
+import { SampleMissWindow } from "./sample-misses";
 
 type History = { membership: string; arrival: TwoSecondAverage; lag: TwoSecondAverage; age: TwoSecondAverage };
 export type GroupMetric = {
   group: number; key: string; continuous: boolean; onChange: boolean;
   arrival: number; requested?: number; lag?: number; age?: number;
-  averageArrival?: number; averageLag?: number; averageAge?: number;
+  averageArrival?: number; averageLag?: number; averageAge?: number; missRate?: number;
 };
+const missPercent = (missed: number, expected: number) => expected ? 100 * missed / expected : undefined;
 const mean = (values: (number | undefined)[]) => {
   const available = values.filter((value): value is number => value !== undefined && Number.isFinite(value));
   return available.length ? available.reduce((sum, value) => sum + value, 0) / available.length : undefined;
@@ -19,6 +21,11 @@ const mean = (values: (number | undefined)[]) => {
 export class GroupMetrics {
   private session?: Session;
   private histories = new Map<number, History>();
+  private readonly missWindows = new WeakMap<Subscription, SampleMissWindow>();
+
+  pauseMissObservation() {
+    for (const sub of this.session?.active.values() ?? []) this.missWindows.get(sub)?.pause();
+  }
 
   update(session: Session | undefined, now: number, renderToPhotonMs = 0) {
     if (session !== this.session) { this.histories.clear(); this.session = session; }
@@ -29,6 +36,9 @@ export class GroupMetrics {
     }
     for (const group of this.histories.keys()) if (!subscriptions.has(group)) this.histories.delete(group);
     const groups: GroupMetric[] = [];
+    const displayDelay = BigInt(Math.round(renderToPhotonMs * 1e6));
+    const serverNow = session?.consumptionTime === undefined ? undefined : session.consumptionTime - displayDelay;
+    let totalMissed = 0, totalExpected = 0;
     for (const [group, members] of [...subscriptions].sort(([a], [b]) => a - b)) {
       members.sort((a, b) => a.request.id - b.request.id);
       const membership = members.map(s => `${s.request.id}:${s.generation}`).join(",");
@@ -43,12 +53,17 @@ export class GroupMetrics {
       const arrival = members.reduce((sum, s) => sum + s.arrivals.filter(at => at > now - 1000 && at <= now).length, 0);
       let acquired: bigint | undefined, represented: bigint | undefined;
       let missing = false, missingTarget = false;
+      let missed = 0, expected = 0;
       if (continuous) for (const sub of timed) {
         // Use the same prediction selection and stale cutoff as the frame's
         // values. Reusing a current snapshot advances these intervals; an idle
         // period after it stops being used must not masquerade as sample use.
-        const snapshot = selectedBundle(sub, 0);
-        if (!snapshot || staleBundle(sub, 0, now)) { missing = true; continue; }
+        const snapshot = staleBundle(sub, 0, now) ? undefined : selectedBundle(sub, 0);
+        let missWindow = this.missWindows.get(sub);
+        if (!missWindow) { missWindow = new SampleMissWindow(); this.missWindows.set(sub, missWindow); }
+        const counts = missWindow.update(now, serverNow, sub.request, snapshot?.packet.timestamp, displayDelay);
+        missed += counts.missed; expected += counts.expected;
+        if (!snapshot) { missing = true; continue; }
         const packet = snapshot.packet;
         if (acquired === undefined || packet.timestamp < acquired) acquired = packet.timestamp;
         if (packet.predictedFor === null) missingTarget = true;
@@ -58,12 +73,14 @@ export class GroupMetrics {
       // endpoints. Only the latter includes the render-to-photon estimate.
       const age = !missing && acquired !== undefined ? session!.sampleAge(acquired, now) : undefined;
       const lag = !missing && !missingTarget && represented !== undefined ? session!.sampleLag(represented, now, renderToPhotonMs) : undefined;
-      groups.push({ group, key: `${group}:${membership}`, continuous, onChange: timed.length === 0,
+      totalMissed += missed; totalExpected += expected;
+      groups.push({ group, key: `${group}:${membership}`, continuous, onChange: timed.length === 0, missRate: missPercent(missed, expected),
         arrival, requested: timed.length ? timed.reduce((sum, s) => sum + publicationRate(s.request), 0) : undefined,
         lag, age, averageArrival: history.arrival.update(arrival, now), averageLag: history.lag.update(lag, now),
         averageAge: history.age.update(age, now) });
     }
     const continuous = groups.filter(group => group.continuous);
-    return { groups, arrival: mean(continuous.map(g => g.averageArrival)), lag: mean(continuous.map(g => g.averageLag)) };
+    return { groups, arrival: mean(continuous.map(g => g.averageArrival)), lag: mean(continuous.map(g => g.averageLag)),
+      missRate: missPercent(totalMissed, totalExpected) };
   }
 }

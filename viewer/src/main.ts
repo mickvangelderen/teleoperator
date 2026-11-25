@@ -43,6 +43,7 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
     <p id="recording-status" class="recording-status" role="status" hidden></p>
     <section class="metrics" aria-label="Viewer metrics">
       <viewer-metric id="age-metric" label="SAMPLE AGE" value-id="sample-age" unit="ms" precision="1"></viewer-metric>
+      <viewer-metric id="miss-metric" label="SAMPLE MISS RATE" value-id="sample-miss-rate" unit="%" precision="1"></viewer-metric>
       <viewer-metric id="arrival-metric" label="ARRIVAL RATE" value-id="arrival-rate" unit="Hz" precision="1"></viewer-metric>
       <viewer-metric id="latency-metric" label="NETWORK LATENCY" value-id="estimated-latency" unit="ms" precision="2"></viewer-metric>
       <viewer-metric id="lag-metric" label="SAMPLE LAG" value-id="sample-lag" unit="ms" precision="2"></viewer-metric>
@@ -118,6 +119,8 @@ const animate = (frameTime: number) => {
 let frame = requestAnimationFrame(animate);
 const performancePanel = mountPerformancePanel(element("performance"));
 const sampleAgeIndicator = mountSampleAge(element<MetricDisplay>("age-metric"));
+const missChart = mountSparkline(element("miss-metric"), "miss-chart", "Percentage of expected updates missed over the last 60 s.\nEach continuous subscription is checked on the frame closest to its scheduled deadline. Frames between updates are skipped.\nA miss means the selected acquisition was missing, already counted, or nearest to an older publication slot.\nEach line shows one group. The headline divides all misses by all expected updates.");
+const missGroups = mountGroupLegend(missChart.tooltip, "%", 1);
 const arrivalChart = mountSparkline(element("arrival-metric"), "arrival-chart", "Message arrivals per second by group.\nEach group shows its 2 s average. The headline averages the continuous dynamic groups equally.\nSolid: actual. Dashed: requested.");
 const arrivalGroups = mountGroupLegend(arrivalChart.tooltip, "Hz");
 const latencyChart = mountSparkline(element("latency-metric"), "latency-chart", "Estimated one-way latency.\nThe headline shows a 2 s average.");
@@ -136,7 +139,7 @@ void import("./spatial").then(({ SpatialView }) => {
 function renderState(state: State, view: ReturnType<typeof spatialFrames>, now: number) {
   if (metricSession !== state.session) {
     metricSession = state.session;
-    for (const chart of [sampleAgeIndicator, arrivalChart, latencyChart, lagChart]) chart.reset();
+    for (const chart of [sampleAgeIndicator, missChart, arrivalChart, latencyChart, lagChart]) chart.reset();
     latencyAverage.reset();
   }
   text("graphics-status", graphicsStatus);
@@ -172,6 +175,10 @@ function renderState(state: State, view: ReturnType<typeof spatialFrames>, now: 
   if (session?.capabilities && mountedSession !== session) mountCapabilities(session);
   const metrics = groupMetrics.update(session, now, renderToPhotonMs);
   sampleAgeIndicator.update(metrics.groups, state.deliveryHealth, session?.capabilities);
+  const continuous = metrics.groups.filter(group => group.continuous);
+  element<MetricDisplay>("miss-metric").update(metrics.missRate);
+  missGroups(continuous.map(g => ({ group: g.group, label: groupLabel(session?.capabilities, g.group), value: g.missRate })));
+  missChart.update(continuous.map(g => ({ key: g.key, value: g.missRate, color: groupColor(g.group) })), now);
   element<MetricDisplay>("arrival-metric").update(metrics.arrival);
   arrivalGroups(metrics.groups.map(g => ({ ...g, label: groupLabel(session?.capabilities, g.group), value: g.averageArrival })));
   arrivalChart.update(metrics.groups.flatMap(group => [
@@ -179,9 +186,8 @@ function renderState(state: State, view: ReturnType<typeof spatialFrames>, now: 
     { key: `${group.key}:actual`, value: group.arrival, color: groupColor(group.group), className: "arrival-actual-line" },
   ]), now);
   element<MetricDisplay>("lag-metric").update(metrics.lag);
-  const lagMetrics = metrics.groups.filter(group => group.continuous);
-  lagGroups(lagMetrics.map(g => ({ ...g, label: groupLabel(session?.capabilities, g.group), value: g.averageLag })));
-  lagChart.update(lagMetrics.map(group => ({ key: group.key, value: group.lag, color: groupColor(group.group), peak: true })), now);
+  lagGroups(continuous.map(g => ({ ...g, label: groupLabel(session?.capabilities, g.group), value: g.averageLag })));
+  lagChart.update(continuous.map(group => ({ key: group.key, value: group.lag, color: groupColor(group.group), peak: true })), now);
   const latency = session?.latestNetworkLatency(now);
   const displayedLatency = latencyAverage.update(latency, now);
   element<MetricDisplay>("latency-metric").update(displayedLatency);
@@ -268,7 +274,10 @@ function activateConnection() {
 }
 connectButton.onclick = activateConnection;
 dialog.querySelector("form")!.onsubmit = event => { event.preventDefault(); activateConnection(); };
-document.addEventListener("visibilitychange", () => connection?.visibilityChanged(performance.now(), !document.hidden));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) groupMetrics.pauseMissObservation();
+  connection?.visibilityChanged(performance.now(), !document.hidden);
+});
 window.addEventListener("pagehide", () => { cancelAnimationFrame(frame); chooser.dispose(); connection?.close(); performancePanel.dispose(); });
 
 for (const id of ["view-angle", "view-zoom"]) element(id).oninput = () => {
