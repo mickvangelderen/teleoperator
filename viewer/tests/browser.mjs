@@ -76,10 +76,10 @@ try {
   const workspace = await page.locator(".workspace").boundingBox(), metrics = await page.locator(".metrics").boundingBox();
   assert.equal(workspace.width, metrics.width, "Tracking workspace uses the full available width");
   await selectGroup(page, 3);
-  assert.equal((await selectedEntry(page)).delivery, 2);
+  assert.equal((await selectedEntry(page)).delivery, 1);
   assert.equal((await selectedEntry(page)).bundleLengths[0], 0);
   assert.equal(await page.locator('[data-field="rate"]').isVisible(), true);
-  await page.locator('[data-field="delivery"]').selectOption("1");
+  await page.locator('[data-field="delivery"]').selectOption("2");
   assert.equal((await selectedEntry(page)).bundleLengths[0], 0, "Channel does not choose bundle delivery");
   await page.locator('[data-action="discard"]').click();
   await page.locator("#skeleton-view").selectOption("rest");
