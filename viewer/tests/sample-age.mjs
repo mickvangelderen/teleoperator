@@ -16,7 +16,7 @@ export async function checkSampleAge(page, output) {
   assert.equal(await page.locator("#delivery-health-detail").isVisible(), false);
   await page.locator("#age-chart").hover();
   assert.equal(await page.locator("#delivery-health-detail").isVisible(), true);
-  assert.match(await page.locator("#age-chart-tooltip").textContent(), /2 s averages/);
+  assert.match(await page.locator("#age-chart-tooltip").textContent(), /5 s averages/);
   assert.ok(await page.locator("#age-chart-tooltip .group-value").count() > 0);
   await page.locator("#arrival-chart").hover();
   assert.equal(await page.locator("#arrival-chart-tooltip").isVisible(), true);

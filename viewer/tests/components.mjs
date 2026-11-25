@@ -186,9 +186,25 @@ try {
     const b = firstX();
     chart.update(series, 1200);
     const c = firstX();
-    return { distances: [a - b, b - c], expected: svg.getBoundingClientRect().width * 50 / 10000,
+    return { distances: [a - b, b - c], expected: svg.getBoundingClientRect().width * 50 / 30000,
       samePath: svg.querySelector("path") === path };
   });
+  const history = await page.evaluate(() => {
+    const { chart } = window.componentsFixture, svg = document.querySelector("#example-chart");
+    chart.reset();
+    const series = [{ key: "fast", color: "green", value: 0, peak: true }];
+    // 250 observations/s, with one short peak on the oldest visible edge.
+    for (let at = 0; at <= 31_000; at += 4) {
+      series[0].value = at === 1020 ? 100 : 1;
+      chart.update(series, at);
+    }
+    const path = svg.querySelector("path"), before = path.getAttribute("d");
+    chart.update(series, 31_100);
+    return { points: before.match(/[ML]/g).length, before, after: path.getAttribute("d") };
+  });
+  assert.equal(history.points, 301, "The 30-second plot keeps both edges at high refresh");
+  assert.match(history.before, /^M0\.000,4\.00/);
+  assert.equal(new Set([...history.after.matchAll(/,([\d.]+)/g)].map(m => m[1])).size, 1, "The line is flat after the old peak expires");
   assert.ok(scroll.samePath);
   for (const distance of scroll.distances) {
     assert.ok(Math.abs(distance - scroll.expected) < 0.01, `A 50 ms step moved ${distance} px, expected ${scroll.expected} px`);

@@ -1,14 +1,15 @@
 import { changedOnly, publicationRate, restGroup } from "./protocol";
 import { selectedBundle } from "./session";
 import type { Session, Subscription } from "./session";
-import { TwoSecondAverage } from "./statistics";
+import { DashboardAverage } from "./statistics";
 import { staleBundle } from "./tracking-view";
 import { publicationSlot } from "./publication-slot";
-import { SampleMissWindow } from "./sample-misses";
+import { SampleMissWindow, type MissObservation } from "./sample-misses";
 
-type History = { membership: string; arrival: TwoSecondAverage; lag: TwoSecondAverage; age: TwoSecondAverage };
+type History = { membership: string; arrival: DashboardAverage; lag: DashboardAverage; age: DashboardAverage };
 export type GroupMetric = {
   group: number; key: string; continuous: boolean; onChange: boolean;
+  missObservations: MissObservation[];
   arrival: number; requested?: number; lag?: number; age?: number;
   averageArrival?: number; averageLag?: number; averageAge?: number; missRate?: number;
 };
@@ -46,7 +47,7 @@ export class GroupMetrics {
       const membership = members.map(s => `${s.request.id}:${s.generation}`).join(",");
       let history = this.histories.get(group);
       if (!history || history.membership !== membership) {
-        history = { membership, arrival: new TwoSecondAverage(), lag: new TwoSecondAverage(), age: new TwoSecondAverage() };
+        history = { membership, arrival: new DashboardAverage(), lag: new DashboardAverage(), age: new DashboardAverage() };
         this.histories.set(group, history);
       }
       const timed = members.filter(s => !changedOnly(s.request));
@@ -55,6 +56,7 @@ export class GroupMetrics {
       const arrival = members.reduce((sum, s) => sum + s.arrivals.filter(at => at > now - 1000 && at <= now).length, 0);
       let acquired: bigint | undefined, represented: bigint | undefined;
       let missing = false, missingTarget = false;
+      const missObservations: MissObservation[] = [];
       let missed = 0, expected = 0;
       if (continuous) for (const sub of timed) {
         let missWindow = this.missWindows.get(sub);
@@ -63,6 +65,7 @@ export class GroupMetrics {
         const available = receipt && receipt.arrivedAt <= now
           ? publicationSlot(receipt.packet.timestamp, sub.request, receipt.previousAcquisition) : undefined;
         const counts = missWindow.update(now, serverNow, sub.request, sub.computeLeadNs, available);
+        if (missWindow.observation) missObservations.push(missWindow.observation);
         missed += counts.missed; expected += counts.expected;
         // Age and lag describe the value actually used to compute this frame.
         const snapshot = staleBundle(sub, 0, now) ? undefined : selectedBundle(sub, 0);
@@ -77,7 +80,7 @@ export class GroupMetrics {
       const age = !missing && acquired !== undefined ? session!.sampleAge(acquired, now) : undefined;
       const lag = !missing && !missingTarget && represented !== undefined ? session!.sampleLag(represented, now, renderToPhotonMs) : undefined;
       totalMissed += missed; totalExpected += expected;
-      groups.push({ group, key: `${group}:${membership}`, continuous, onChange: timed.length === 0, missRate: missPercent(missed, expected),
+      groups.push({ group, key: `${group}:${membership}`, continuous, onChange: timed.length === 0, missObservations, missRate: missPercent(missed, expected),
         arrival, requested: timed.length ? timed.reduce((sum, s) => sum + publicationRate(s.request), 0) : undefined,
         lag, age, averageArrival: history.arrival.update(arrival, now), averageLag: history.lag.update(lag, now),
         averageAge: history.age.update(age, now) });

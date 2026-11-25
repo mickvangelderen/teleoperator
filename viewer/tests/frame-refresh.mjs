@@ -104,7 +104,7 @@ export async function checkMetricAverages(page) {
     const read = () => Object.fromEntries(["sample-lag", "sample-age", "estimated-latency", "arrival-rate", "frame-rate", "delivery-health-detail"].map(id => [id, document.getElementById(id).textContent]));
     const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
     try {
-      await wait(2100);
+      await wait(5100);
       const baseline = read();
       estimate = 1000; await wait(200);
       const spike = read();
@@ -113,7 +113,7 @@ export async function checkMetricAverages(page) {
         const y = [...path.matchAll(/[ML]-?[\d.]+,(-?[\d.]+)/g)].map(match => Number(match[1]));
         return { selector, changed: Math.abs(y.at(-1) - y.at(-4)) > 1 };
       });
-      estimate = 75; await wait(2100);
+      estimate = 75; await wait(5100);
       const sustained = read();
       estimate = undefined; await wait(100);
       const missing = read();
@@ -121,7 +121,7 @@ export async function checkMetricAverages(page) {
       const ahead = read()["sample-lag"];
       const input = document.querySelector("#render-to-photon");
       input.value = "30"; input.dispatchEvent(new Event("input", { bubbles: true }));
-      await wait(2100);
+      await wait(5100);
       const changed = read()["sample-lag"];
       input.value = "-1"; input.dispatchEvent(new Event("input", { bubbles: true }));
       await wait(100);
@@ -146,7 +146,7 @@ export async function checkMetricAverages(page) {
   assert.ok(delivery && Number(delivery[1]) > 50 && Number(delivery[1]) < 1000);
   assert.ok(Math.abs(Number(delivery[2]) - Number(delivery[1]) - 20) < 0.01, "The displayed threshold averages the same frames as the delivery time");
   for (const graph of result.graphSpikes) assert.equal(graph.changed, true, `${graph.selector} must still show the raw spike`);
-  assert.deepEqual(result.sustained, expected(75), "All displayed values follow sustained changes within two seconds");
+  assert.deepEqual(result.sustained, expected(75), "All displayed values follow sustained changes over five seconds");
   for (const id of ["sample-lag", "sample-age", "estimated-latency", "delivery-health-detail"]) assert.equal(result.missing[id], id === "delivery-health-detail" ? "Delivery: unknown · — · late above —" : "—", "Missing estimates clear display history immediately");
   assert.equal(result.ahead, "-3.00 ms");
   assert.equal(result.changed, "27.00 ms", "Configured display delay changes lag at estimated effect exactly once");

@@ -186,7 +186,8 @@ test("headline is the mean of group averages, while raw traces retain staggered 
   sample(s, 1, 1300, 1300); sample(s, 2, 1300, 1300);
   result = metrics.update(s, 3300);
   assert.equal(result.lag, undefined, "Stale snapshots cannot contribute a lag");
-  assert.equal(result.arrival, 0, "Silence is zero arrivals, not a missing value");
+  assert.equal(result.groups[0].arrival, 0, "Silence is zero raw arrivals");
+  assert.equal(result.arrival, 36, "The silent frame and three earlier frames still contribute to the five-second mean");
   sample(s, 1, 3290, 3300); sample(s, 2, 3270, 3300);
   result = metrics.update(s, 3300); assert.equal(result.lag, 20, "Missing data clears old average history");
 });

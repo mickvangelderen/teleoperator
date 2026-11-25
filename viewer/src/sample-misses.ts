@@ -1,5 +1,7 @@
 import type { Timing } from "./protocol";
-import { RollingRate } from "./statistics";
+import { DASHBOARD_SUMMARY_MS, RollingRate } from "./statistics";
+
+export type MissObservation = { at: number; missed: boolean };
 
 type Schedule = Pick<Timing, "interval" | "phase">;
 type Observation = {
@@ -15,10 +17,11 @@ function slotAtOrBefore(at: bigint, phase: bigint, interval: bigint) {
 // One observer per continuous subscription. Freeze availability at compute,
 // then use the neighboring actual frames to assign planned deadlines.
 export class SampleMissWindow {
-  private readonly expected = new RollingRate(60_000);
-  private readonly missed = new RollingRate(60_000);
+  private readonly expected = new RollingRate(DASHBOARD_SUMMARY_MS);
+  private readonly missed = new RollingRate(DASHBOARD_SUMMARY_MS);
   private previous?: Observation;
   private lastCountedSlot?: bigint;
+  observation?: MissObservation;
 
   pause() { this.previous = undefined; this.lastCountedSlot = undefined; }
 
@@ -26,11 +29,13 @@ export class SampleMissWindow {
     // A longer lead can move an already observed publication to a later frame.
     if (this.lastCountedSlot !== undefined && due <= this.lastCountedSlot) return;
     this.lastCountedSlot = due;
+    this.observation = { at, missed: available === undefined || available < due };
     this.expected.add(at);
-    if (available === undefined || available < due) this.missed.add(at);
+    if (this.observation.missed) this.missed.add(at);
   }
 
   update(now: number, serverNow: bigint | undefined, timing: Schedule, computeLead: bigint | undefined, availableSlot?: bigint) {
+    this.observation = undefined;
     if (serverNow === undefined || serverNow < 0n) {
       this.pause();
     } else {

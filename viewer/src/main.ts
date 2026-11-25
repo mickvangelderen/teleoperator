@@ -16,7 +16,7 @@ import { SubscriptionEditor } from "./ui/subscription-editor";
 import { Recorder } from "./recording";
 import { setAttribute, setText } from "./dom";
 import { Visualization } from "./visualization";
-import { RollingRate, TwoSecondAverage } from "./statistics";
+import { RollingRate, DashboardAverage } from "./statistics";
 import { GroupMetrics } from "./group-metrics";
 import { groupLabel } from "./group-name";
 import { mountSampleAge } from "./sample-age-view";
@@ -84,8 +84,8 @@ let subscriptionEditor: SubscriptionEditor | undefined;
 let graphicsStatus = "Loading 3D view…";
 const setGraphicsStatus = (message: string) => { graphicsStatus = message; };
 const groupMetrics = new GroupMetrics();
-const latencyAverage = new TwoSecondAverage();
-const frameRateAverage = new TwoSecondAverage();
+const latencyAverage = new DashboardAverage();
+const frameRateAverage = new DashboardAverage();
 const nonSpatialFrames = new RollingRate();
 let renderToPhotonMs = 0;
 const animate = (frameTime: number) => {
@@ -119,13 +119,13 @@ const animate = (frameTime: number) => {
 let frame = requestAnimationFrame(animate);
 const performancePanel = mountPerformancePanel(element("performance"));
 const sampleAgeIndicator = mountSampleAge(element<MetricDisplay>("age-metric"));
-const missChart = mountSparkline(element("miss-metric"), "miss-chart", "Estimated percentage of expected updates missed over the last 60 s.\nAutomatic schedules use the frame closest to the planned delivery deadline. Without a planned deadline, the first frame at or after publication checks the latest due update. Frames between updates are skipped.\nA miss means the due update or a newer one had not arrived by that frame. Publication slots are estimated from acquisition times.\nEach line shows one group. The headline divides all misses by all expected updates.");
+const missChart = mountSparkline(element("miss-metric"), "miss-chart", "Estimated percentage of expected updates missed at consumption.\nAutomatic schedules use the frame closest to the planned delivery deadline. Without a planned deadline, the first frame at or after publication checks the latest due update. Frames between updates are skipped.\nA miss means the due update or a newer one had not arrived by that frame. Publication slots are estimated from acquisition times.\nEach plotted point divides misses by expected updates in that 100 ms bucket. The group values and headline use the last 5 s. The headline divides all misses by all expected updates.");
 const missGroups = mountGroupLegend(missChart.tooltip, "%", 1);
-const arrivalChart = mountSparkline(element("arrival-metric"), "arrival-chart", "Message arrivals per second by group.\nEach group shows its 2 s average. The headline averages the continuous dynamic groups equally.\nSolid: actual. Dashed: requested.");
+const arrivalChart = mountSparkline(element("arrival-metric"), "arrival-chart", "Message arrivals per second by group.\nEach group shows its 5 s average. The headline averages the continuous dynamic groups equally.\nSolid: actual. Dashed: requested.");
 const arrivalGroups = mountGroupLegend(arrivalChart.tooltip, "Hz");
-const latencyChart = mountSparkline(element("latency-metric"), "latency-chart", "Estimated one-way latency.\nThe headline shows a 2 s average.");
-const frameChart = mountSparkline(element("frame-metric"), "frame-chart", "Frames rendered per second.\nThe headline shows a 2 s average.");
-const lagChart = mountSparkline(element("lag-metric"), "lag-chart", "How far the time the sample represents falls behind the expected display time.\nExpected display time = frame computation time + render-to-photon delay.\nEach group shows its 2 s average. The headline averages the available groups equally.\nUnavailable groups are excluded.\nMissing actual sample times stay unavailable. Negative means the sample represents a time ahead of expected display.");
+const latencyChart = mountSparkline(element("latency-metric"), "latency-chart", "Estimated one-way latency.\nThe headline shows a 5 s average.");
+const frameChart = mountSparkline(element("frame-metric"), "frame-chart", "Frames rendered per second.\nThe headline shows a 5 s average.");
+const lagChart = mountSparkline(element("lag-metric"), "lag-chart", "How far the time the sample represents falls behind the expected display time.\nExpected display time = frame computation time + render-to-photon delay.\nEach group shows its 5 s average. The headline averages the available groups equally.\nUnavailable groups are excluded.\nMissing actual sample times stay unavailable. Negative means the sample represents a time ahead of expected display.");
 const lagGroups = mountGroupLegend(lagChart.tooltip, "ms", 2);
 let metricSession: Session | undefined;
 void import("./spatial").then(({ SpatialView }) => {
@@ -178,7 +178,7 @@ function renderState(state: State, view: ReturnType<typeof spatialFrames>, now: 
   const continuous = metrics.groups.filter(group => group.continuous);
   element<MetricDisplay>("miss-metric").update(metrics.missRate);
   missGroups(continuous.map(g => ({ group: g.group, label: groupLabel(session?.capabilities, g.group), value: g.missRate })));
-  missChart.update(continuous.map(g => ({ key: g.key, value: g.missRate, color: groupColor(g.group) })), now);
+  missChart.update(continuous.map(g => ({ key: g.key, missObservations: g.missObservations, color: groupColor(g.group) })), now);
   element<MetricDisplay>("arrival-metric").update(metrics.arrival);
   arrivalGroups(metrics.groups.map(g => ({ ...g, label: groupLabel(session?.capabilities, g.group), value: g.averageArrival })));
   arrivalChart.update(metrics.groups.flatMap(group => [

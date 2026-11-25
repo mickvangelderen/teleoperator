@@ -47,19 +47,19 @@ test("without a planned compute deadline, the first frame at or after publicatio
   assert.deepEqual(frame(75, 63), { missed: 1, expected: 3 });
 });
 
-test("a rolling minute expires by compute time across pauses and schedule changes", () => {
+test("the five-second miss summary expires by compute time across pauses and schedule changes", () => {
   const window = new SampleMissWindow(), schedule = timing(50);
   const frame = (time: number, slot?: number, lead = 0n) => window.update(time, ms(1000 + time), schedule, lead,
     slot === undefined ? undefined : ms(1000 + slot));
   frame(0); frame(20); frame(40, 40); frame(50, 40);
-  assert.deepEqual(window.update(60_019, undefined, schedule, 0n), { missed: 1, expected: 2 });
-  assert.deepEqual(frame(60_020), { missed: 0, expected: 1 });
+  assert.deepEqual(window.update(5_019, undefined, schedule, 0n), { missed: 1, expected: 2 });
+  assert.deepEqual(frame(5_020), { missed: 0, expected: 1 });
   schedule.phase = ms(4);
-  assert.deepEqual(frame(60_040), { missed: 0, expected: 0 });
-  assert.deepEqual(frame(60_050), { missed: 1, expected: 1 });
-  assert.deepEqual(frame(60_064, undefined, ms(5)), { missed: 1, expected: 1 });
+  assert.deepEqual(frame(5_040), { missed: 0, expected: 0 });
+  assert.deepEqual(frame(5_050), { missed: 1, expected: 1 });
+  assert.deepEqual(frame(5_064, undefined, ms(5)), { missed: 1, expected: 1 });
   window.pause();
-  assert.deepEqual(frame(60_104), { missed: 1, expected: 1 });
+  assert.deepEqual(frame(5_104), { missed: 1, expected: 1 });
 });
 
 test("the next real frame finalizes a pending miss under the schedule used at compute", () => {

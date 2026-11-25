@@ -3,25 +3,27 @@ import { setAttribute, setSelectableText } from "./dom";
 import { ViewerTooltip } from "./ui/tooltip";
 import { formatMeasurement } from "./ui/format";
 
-import { SparklineHistory } from "./sparkline-history";
+import { DASHBOARD_HISTORY_MS } from "./statistics";
+import type { MissObservation } from "./sample-misses";
+import { SparklineHistory, SPARKLINE_BUCKET_MS } from "./sparkline-history";
 import { groupColor, referenceDash } from "./ui/graph-style";
 export { groupColor, neutralColor } from "./ui/graph-style";
 
-type Series = { key: string; value?: number; color: string; dashed?: boolean; peak?: boolean; className?: string };
+type Series = { key: string; missObservations?: readonly MissObservation[]; value?: number; color: string; dashed?: boolean; peak?: boolean; className?: string };
 
-const historyMs = 10_000;
-const msPerXUnit = historyMs / 100;
+const msPerXUnit = DASHBOARD_HISTORY_MS / 100;
+const historyLabel = `Graph shows the last ${DASHBOARD_HISTORY_MS / 1000} s.`;
 
 export function mountSparkline(container: HTMLElement, id: string, description: string) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.id = id; svg.classList.add("metric-chart");
   svg.setAttribute("viewBox", "0 0 100 48"); svg.setAttribute("preserveAspectRatio", "none");
-  svg.setAttribute("role", "img"); svg.setAttribute("aria-label", `${description} Last 10 s.`);
+  svg.setAttribute("role", "img"); svg.setAttribute("aria-label", `${description} ${historyLabel}`);
   const plot = new ViewerTooltip(); plot.classList.add("metric-plot");
   container.tabIndex = 0;
   container.setAttribute("role", "group");
   container.setAttribute("aria-label", container.getAttribute("label") ?? description);
-  plot.configure(svg, `${description}\nLast 10 s.`, `${id}-tooltip`, container);
+  plot.configure(svg, `${description}\n${historyLabel}`, `${id}-tooltip`, container);
   const tooltip = plot.content;
   container.append(plot);
   const lines = new Map<string, { path: SVGPathElement; history: SparklineHistory }>();
@@ -38,13 +40,15 @@ export function mountSparkline(container: HTMLElement, id: string, description: 
         if (!line) {
           const path = document.createElementNS(svg.namespaceURI, "path") as SVGPathElement;
           path.setAttribute("stroke", item.color);
+          if (item.missObservations) path.setAttribute("stroke-linecap", "round");
           if (item.dashed) path.setAttribute("stroke-dasharray", referenceDash.join(" "));
           if (item.className) path.setAttribute("class", item.className);
           svg.append(path);
           line = { path, history: new SparklineHistory() }; lines.set(item.key, line);
           lastDraw = -Infinity;
         }
-        line.history.add(now, item.value, item.peak);
+        if (item.missObservations) line.history.addMisses(now, item.missObservations);
+        else line.history.add(now, item.value, item.peak);
       }
       if (!lines.size) return;
       // Scroll each frame between 10 Hz path redraws.
@@ -55,13 +59,19 @@ export function mountSparkline(container: HTMLElement, id: string, description: 
       }
       setAttribute(svg, "viewBox", "0 0 100 48");
       lastDraw = now;
-      const values = [...lines.values()].flatMap(l => l.history.samples.flatMap(s => s.value === undefined ? [] : [s.value]));
-      const min = Math.min(0, ...values), max = Math.max(1, ...values), range = max - min;
+      let min = 0, max = 1;
+      for (const { history } of lines.values()) for (const { value } of history.samples) {
+        if (value !== undefined) { min = Math.min(min, value); max = Math.max(max, value); }
+      }
+      const range = max - min;
       for (const { path, history } of lines.values()) {
         let previous = -Infinity, data = "";
         for (const sample of history.samples) {
           if (sample.value === undefined) { previous = -Infinity; continue; }
-          data += `${sample.at - previous <= 100 ? "L" : "M"}${((sample.at - now + historyMs) / msPerXUnit).toFixed(2)},${(46 - (sample.value - min) / range * 42).toFixed(2)}`;
+          const start = sample.at - previous > SPARKLINE_BUCKET_MS;
+          data += `${start ? "M" : "L"}${((sample.at - now + DASHBOARD_HISTORY_MS) / msPerXUnit).toFixed(3)},${(46 - (sample.value - min) / range * 42).toFixed(2)}`;
+          // A lone due update between empty buckets is a visible point.
+          if (start && sample.expected) data += "l0,0";
           previous = sample.at;
         }
         setAttribute(path, "d", data);

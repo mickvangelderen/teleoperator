@@ -7,14 +7,14 @@ import { groupLabel } from "./group-name";
 import { groupColor, mountGroupLegend, mountSparkline } from "./sparkline";
 import type { MetricDisplay } from "./ui/metric-display";
 import { formatMeasurement } from "./ui/format";
-import { TwoSecondAverage } from "./statistics";
+import { DashboardAverage } from "./statistics";
 
 export function mountSampleAge(container: MetricDisplay) {
-  const chart = mountSparkline(container, "age-chart", "How much time passed between obtaining the sample and using it to compute the frame.\nNo render-to-photon delay is added.\nEach frame contributes the age of its oldest used continuous sample, including frames that reuse a sample.\nThe headline and group values show 2 s averages.\nDelivery status is current. Delivery time and threshold show 2 s averages.");
+  const chart = mountSparkline(container, "age-chart", "How much time passed between obtaining the sample and using it to compute the frame.\nNo render-to-photon delay is added.\nEach frame contributes the age of its oldest used continuous sample, including frames that reuse a sample.\nThe headline and group values show 5 s averages.\nDelivery status is current. Delivery time and threshold show 5 s averages.");
   const delivery = document.createElement("strong"); delivery.id = "delivery-health-detail";
   chart.tooltip.prepend(delivery);
   const groups = mountGroupLegend(chart.tooltip, "ms");
-  const sampleAverage = new TwoSecondAverage(), deliveryAverage = new TwoSecondAverage(), thresholdAverage = new TwoSecondAverage();
+  const sampleAverage = new DashboardAverage(), deliveryAverage = new DashboardAverage(), thresholdAverage = new DashboardAverage();
   return {
     reset() { chart.reset(); sampleAverage.reset(); deliveryAverage.reset(); thresholdAverage.reset(); },
     update(metrics: GroupMetric[], health: DeliveryHealth, capabilities?: Capabilities) {

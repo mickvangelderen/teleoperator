@@ -104,7 +104,7 @@ try {
   });
   await dialog.getByRole("button", { name: "Connect" }).click();
   await page.waitForFunction(() => document.querySelector("#arrival-rate").textContent === "40.0 Hz");
-  await page.waitForTimeout(2100);
+  await page.waitForTimeout(5100);
   assert.equal(await page.locator("header #status").textContent(), "Connected");
   const lag = parseFloat(await page.locator("#sample-lag").textContent());
   assert.ok(lag >= 50 && lag < 85, `Input group lag mean: ${lag}`);
@@ -115,7 +115,7 @@ try {
   assert.deepEqual(await page.locator("#miss-chart path").evaluateAll(lines => lines.map(line => line.getAttribute("stroke"))), lagColors);
   await page.locator("#miss-metric").focus();
   assert.equal(await page.locator("#miss-chart-tooltip").isVisible(), true);
-  assert.match(await page.locator("#miss-chart-tooltip").textContent(), /last 60 s/);
+  assert.match(await page.locator("#miss-chart-tooltip").textContent(), /last 30 s/);
   assert.match(await page.locator("#miss-chart-tooltip").textContent(), /first frame at or after publication/);
   assert.match(await page.locator("#miss-chart-tooltip").textContent(), /had not arrived by that frame/);
   assert.match(await page.locator("#miss-chart-tooltip").textContent(), /divides all misses by all expected updates/);
@@ -134,7 +134,7 @@ try {
   for (const delay of [5, 0, 30]) {
     await page.locator("#render-to-photon").fill(String(delay));
     await page.waitForFunction(delay => window.frameMetrics.groups.slice(0, 2).every(g => Math.abs(g.lag - g.age - (delay - 10)) < 0.00001), delay);
-    await page.waitForTimeout(2100);
+    await page.waitForTimeout(5100);
     const values = await page.evaluate(() => ({ age: parseFloat(document.querySelector("#sample-age").textContent), lag: parseFloat(document.querySelector("#sample-lag").textContent) }));
     assert.ok(Math.abs(values.lag - values.age - (delay - 10)) < 0.1, `Actual displayed endpoints differ only by represented offset and photon delay: ${JSON.stringify(values)}`);
   }
@@ -151,7 +151,7 @@ try {
   assert.match(await page.locator('#age-chart-tooltip [data-group="1"] .group-value').textContent(), /ms$/);
   await page.locator("#render-to-photon").fill("0");
   await page.evaluate(() => { window.dashboardFixture.missingTargets = [false, false]; window.dashboardFixture.acquiredAges = [0, 0]; window.dashboardFixture.lags = [20, 80]; });
-  await page.waitForTimeout(2100);
+  await page.waitForTimeout(5100);
   await page.mouse.move(0, 0); await page.locator("header #connect").focus();
   const pulse = await page.evaluate(async () => {
     const { GroupMetrics } = await import("/src/group-metrics.ts");
@@ -181,7 +181,7 @@ try {
   assert.ok(pulse.high && pulse.recovered, "A one-frame sample lag spike and recovery reached the dashboard");
   assert.equal(Math.floor(pulse.high.at / 100), Math.floor(pulse.recovered.at / 100), "Spike and recovery share a graph bucket");
   await page.waitForTimeout(120);
-  assert.ok(parseFloat(await page.locator("#sample-lag").textContent()) < 100, "The two-second headline average smooths a single-frame spike");
+  assert.ok(parseFloat(await page.locator("#sample-lag").textContent()) < 100, "The five-second headline average smooths a single-frame spike");
   assert.ok(await page.locator("#lag-chart path").first().evaluate(el => /[ML][^,]+,4\.00/.test(el.getAttribute("d"))), "Raw lag trace retains the spike");
   const beforePause = await page.evaluate(() => {
     window.dashboardFixture.lags[0] = 20; window.dashboardFixture.paused = true;
@@ -205,8 +205,6 @@ try {
   await page.locator("#lag-chart-tooltip").hover();
   assert.equal(await page.locator("#lag-chart-tooltip").isVisible(), true);
   await page.screenshot({ path: fileURLToPath(new URL("../../.artifacts/viewer/dashboard/available-average-tooltip.png", import.meta.url)) });
-  await page.evaluate(() => { window.dashboardFixture.lags[0] = -60; });
-  await page.waitForFunction(() => parseFloat(document.querySelector("#sample-lag").textContent) < 0);
   await page.evaluate(() => { window.dashboardFixture.paused = false; window.dashboardFixture.lags[0] = 20; });
   await page.waitForFunction(() => document.querySelector("#sample-lag").textContent.endsWith(" ms"));
 
@@ -224,6 +222,8 @@ try {
       await metric.locator(".metric-label").hover();
       const tooltip = metric.locator('[role="tooltip"]');
       assert.equal(await tooltip.isVisible(), true, "Every dashboard label opens its tooltip");
+      assert.match(await tooltip.textContent(), /5 s/);
+      assert.match(await metric.locator("svg").getAttribute("aria-label"), /5 s[\s\S]*last 30 s/);
       const bounds = await tooltip.boundingBox();
       assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width, `Tooltip fits ${width}px: ${await metric.getAttribute("id")} at ${JSON.stringify(bounds)}`);
       await tooltip.hover(); assert.equal(await tooltip.isVisible(), true, "Pointer can enter every tooltip");
@@ -234,6 +234,56 @@ try {
     await page.locator("header #connect").focus(); await page.mouse.move(0, 0);
     await page.screenshot({ path: `${screenshots}${width}.png` });
   }
+  // Drive the dashboard's normal frame callback with known receipts and compute times.
+  const windows = await page.evaluate(async () => {
+    const { timing } = await import("/src/protocol.ts");
+    const fixture = window.dashboardFixture, session = fixture.session;
+    const raf = window.requestAnimationFrame;
+    const animate = await new Promise(resolve => { window.requestAnimationFrame = fn => { resolve(fn); return 0; }; });
+    const base = Math.ceil(performance.now() / 1000) * 1000 + 60_000;
+    let now = base, value = 100;
+    window.requestAnimationFrame = () => 0;
+    Object.defineProperty(performance, "now", { configurable: true, value: () => now });
+    session.latestNetworkLatency = () => value;
+    try {
+      for (const id of [1, 2]) session.changeSchedule(id, timing(10), now);
+      const step = (offset, reading, representedLag = reading) => {
+        now = base + offset; value = reading;
+        fixture.acquiredAges = [value, value]; fixture.lags = [representedLag, representedLag]; fixture.publish();
+        for (const id of [1, 2]) session.active.get(id).arrivals = Array(value).fill(now);
+        animate(now);
+      };
+      const numbers = () => ["#sample-age", "#sample-lag", "#arrival-rate", "#estimated-latency",
+        '#age-chart-tooltip [data-group="0"] .group-value', '#lag-chart-tooltip [data-group="0"] .group-value',
+        '#arrival-chart-tooltip [data-group="0"] .group-value', "#sample-miss-rate", '#miss-chart-tooltip [data-group="0"] .group-value']
+        .map(selector => parseFloat(document.querySelector(selector).textContent));
+      step(0, 100); step(100, 100); step(4000, 10);
+      const atFour = numbers();
+      step(5000, 10); const atFive = numbers();
+      step(5100, 10); const expired = numbers();
+      // The non-spatial renderer counts actual renders in the preceding second.
+      // At 11.9 s the summary includes 91..99 fps plus one idle observation.
+      for (let t = 6000; t < 7000; t += 10) step(t, 10);
+      step(11_900, 10); const fpsBefore = document.querySelector("#frame-rate").textContent;
+      step(12_000, 10); const fpsAfter = document.querySelector("#frame-rate").textContent;
+      const missPath = () => document.querySelector("#miss-chart path").getAttribute("d");
+      step(30_100, 10); const history = missPath();
+      step(30_200, 10); const after = missPath();
+      // A single forward prediction gives a known negative lag on this compute.
+      step(36_200, 10, -60); const ahead = document.querySelector("#sample-lag").textContent;
+      return { atFour, atFive, expired, fpsBefore, fpsAfter, history, after, ahead };
+    } finally {
+      delete performance.now; delete session.latestNetworkLatency;
+      window.requestAnimationFrame = raf; raf(animate);
+    }
+  });
+  assert.deepEqual(windows.atFour, [70, 70, 70, 70, 70, 70, 70, 50, 50]);
+  assert.deepEqual(windows.atFive, [40, 40, 40, 40, 40, 40, 40, 33.3, 33.3]);
+  assert.deepEqual(windows.expired, [10, 10, 10, 10, 10, 10, 10, 0, 0]);
+  assert.equal(windows.ahead, "-60.00 ms");
+  assert.deepEqual([windows.fpsBefore, windows.fpsAfter], ["86 fps", "1 fps"]);
+  assert.match(windows.history, /M0\.000,4\.00l0,0/, "The raw missed deadline remains on the left edge at 30 seconds");
+  assert.doesNotMatch(windows.after, /[ML][^,]+,4\.00/, "The missed deadline leaves the plot after 30 seconds");
   await page.locator("header #connect").click();
   await page.waitForFunction(() => document.querySelector("#status").textContent === "Disconnected");
   assert.equal(await page.locator("#sample-miss-rate").textContent(), "—");
