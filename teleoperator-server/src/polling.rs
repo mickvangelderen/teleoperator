@@ -148,6 +148,7 @@ struct Demand {
 pub struct PollingLoop {
     demands: BTreeMap<u64, Demand>,
     allowance: Estimate,
+    min_wakeup_allowance: u64,
     overload: Arc<Mutex<Overload>>,
 }
 
@@ -242,6 +243,15 @@ impl PollDelivery {
 }
 
 impl PollingLoop {
+    /// Reserve dispatch time on hosts that must encode and hand off each sample
+    /// on the serial polling thread. Larger observed timer overruns still apply.
+    pub fn with_min_wakeup_allowance(nanoseconds: u64) -> Self {
+        Self {
+            min_wakeup_allowance: nanoseconds,
+            ..Self::default()
+        }
+    }
+
     /// The host's key identifies one source lease (including its connection).
     pub fn insert(&mut self, key: u64, sub: &Subscription, connection: &PollingConnection) {
         sub.publication.lock().unwrap().polled = true;
@@ -320,7 +330,10 @@ impl PollingLoop {
         PollPlan {
             queries: queries.into(),
             visited: false,
-            allowance: self.allowance.maximum(MIN_SLEEP_NS),
+            allowance: self
+                .allowance
+                .maximum(MIN_SLEEP_NS)
+                .max(self.min_wakeup_allowance),
         }
     }
 
@@ -407,6 +420,18 @@ impl PollingLoop {
         state.observe(acquisition);
         if !state.has_values_to_send() {
             state.ready = None;
+            let empty_slot = state.error.is_none();
+            drop(state);
+            // A deliberately silent pass also ages earlier misses out of the
+            // observation window, even though no transport submission follows.
+            if empty_slot {
+                self.overload.lock().unwrap().observation(
+                    &demand.connection,
+                    q.epoch,
+                    q.pass,
+                    false,
+                );
+            }
             return;
         }
         state.ready = Some(PollDelivery {

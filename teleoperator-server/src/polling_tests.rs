@@ -133,6 +133,17 @@ fn independent_deadline_ordering_vectors() {
 }
 
 #[test]
+fn wakeup_margin_keeps_dispatch_time_and_tracks_larger_timer_overruns() {
+    let mut poll = PollingLoop::with_min_wakeup_allowance(MS / 2);
+    let sub = subscribe(&mut peer(), 1, 1, 20 * MS, 10 * MS);
+    poll.insert(1, &sub, &PollingDomain::default().establish(|| {}));
+    poll.woke(0, MS / 10);
+    assert_eq!(poll.plan().wake(), Some(10 * MS - MS / 2));
+    poll.woke(20 * MS, 22 * MS);
+    assert_eq!(poll.plan().wake(), Some(8 * MS));
+}
+
+#[test]
 fn acquisition_submission_and_wakeup_observations_have_distinct_scopes() {
     let mut poll = PollingLoop::default();
     let domain = PollingDomain::default();
@@ -314,8 +325,14 @@ fn empty_results_and_transport_only_misses_do_not_evict() {
     let accepted = peer.prepare(500 * MS).unwrap().unwrap();
     peer.submitted(accepted.token, true).unwrap();
     poll.insert(1, &peer.session().active[&1], &conn);
-    for n in 0..16 {
+    for n in 0..180 {
         let mut plan = poll.plan();
+        // Widely separated timer misses must age out even during ACK silence.
+        if n % 20 == 19 {
+            let late = plan.queries[0].slot + 1;
+            assert!(matches!(poll.next(&mut plan, late), PollStep::Skipped));
+            continue;
+        }
         let start = plan.queries[0].start as u64;
         let slot = plan.queries[0].slot;
         let q = query(&mut poll, &mut plan, start);

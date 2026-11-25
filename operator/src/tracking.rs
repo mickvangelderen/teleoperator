@@ -208,7 +208,13 @@ impl Hub {
             #[cfg(any(target_os = "android", test))]
             observed_inputs: Mutex::new(Vec::new()),
             updates: watch::channel(()).0,
-            demands: Mutex::new(Demands::default()),
+            // Quest encodes and hands each acquisition to its peer before starting
+            // the next query. Closely spaced slots need time for that serial work
+            // even when the kernel timer wakes within a few tens of microseconds.
+            demands: Mutex::new(Demands {
+                planner: PollingLoop::with_min_wakeup_allowance(350_000),
+                ..Default::default()
+            }),
         })
     }
     pub fn subscribe(
