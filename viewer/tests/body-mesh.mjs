@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { chromium } from "playwright-core";
+import { isolateSyntheticBrowser } from "./synthetic-browser.mjs";
 
 // Run against an explicitly chosen private viewer and synthetic server.
 const url = process.env.VIEWER_URL, executablePath = process.env.CHROMIUM_EXECUTABLE;
@@ -9,6 +10,7 @@ const output = new URL("../../.artifacts/body-mesh/", import.meta.url);
 await mkdir(output, { recursive: true });
 const browser = await chromium.launch({ executablePath, headless: true });
 try {
+  const isolation = await isolateSyntheticBrowser(browser, url);
   const page = await browser.newPage({ viewport: { width: 1440, height: 1100 }, deviceScaleFactor: 1 });
   page.setDefaultTimeout(15000);
   const errors = [];
@@ -160,6 +162,7 @@ try {
     } finally { v.dispose(); surface.remove(); }
   });
   assert.deepEqual(remount, { assets: "ready", canvases: 1, visible: true });
+  isolation.assertIsolated();
   assert.deepEqual(errors, []);
   const report = { live, meshOnly, rest, invalid, reconnected, cleanup, remount, archivedRest: captured.provenance, errors };
   await writeFile(new URL("report.json", output), JSON.stringify(report, null, 2) + "\n");
