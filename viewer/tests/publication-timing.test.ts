@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { Session } from "./session-fixture";
 import { timing } from "../src/protocol";
 import { PublicationTiming, scheduleNeedsUpdate } from "../src/publication-timing";
 import type { ClockEstimate } from "../src/clock";
@@ -125,4 +126,52 @@ test("a warm decode window replaces the startup allowances with measured frame a
   assert.ok(warm.predictionOffset < cold.predictionOffset);
   assert.equal(mod(warm.phase + warm.predictionOffset, warm.interval),
     mod(cold.phase + cold.predictionOffset, cold.interval));
+});
+
+test("only confirmed target-grid predictions budget for the measured forward delivery path", () => {
+  const session = new Session();
+  session.receive({ tag: 2, version: 1 });
+  session.receive({ tag: 3, capabilities: { groups: [100], skeletons: [], descriptors: [
+    { id: "value", name: "", description: "", kind: 1, formats: [2], spaces: [], group: 0 },
+  ] } });
+  const request = { ...schedule(100), predictionOffset: ns(3), id: 1, group: 0, delivery: 1,
+    bundles: [[{ descriptor: 0, format: 2, space: 0 }]], sequenceNumberFormat: null };
+  session.request(request);
+  session.receive({ tag: 5, id: 1 });
+  const sub = session.active.get(1)!;
+  const tracker = new PublicationTiming();
+  const now = frames(tracker, 1000, 10);
+  const clock = { offset: ns(5000), delay: ns(4), at: now };
+  for (let i = 0; i < 8; i++) tracker.received(0.3, now);
+  const estimate = () => tracker.schedule(request, now, 0, clock, 2, 100, sub)!;
+  const baseline = estimate();
+  let slot = 350;
+  function publish(delay: number, targetOffset: number | null = 3, advance = true) {
+    if (advance) slot += 10;
+    const bytes = new Uint8Array(21), view = new DataView(bytes.buffer);
+    view.setUint32(0, 1, true);
+    view.setBigUint64(4, clock.offset + ns(slot - 0.5), true);
+    view.setBigUint64(12, targetOffset === null ? 0xffffffffffffffffn : clock.offset + ns(slot + targetOffset), true);
+    session.tracking(bytes, slot + delay);
+  }
+  for (let i = 0; i < 8; i++) publish(8, 2); // Genuine prediction, independent of the requested grid.
+  assert.deepEqual(estimate(), baseline);
+  for (let i = 0; i < 7; i++) publish(8);
+  for (let i = 1; i <= 5; i++) publish(8 + i, 3, false);
+  assert.deepEqual(estimate(), baseline, "Repeated deliveries of one target do not establish more slot observations");
+  publish(8);
+  assert.equal(estimate().predictionOffset - baseline.predictionOffset, ns(6));
+  assert.equal(mod(estimate().phase + estimate().predictionOffset, request.interval),
+    mod(baseline.phase + baseline.predictionOffset, request.interval), "The prediction still represents the same effect");
+  publish(90);
+  assert.equal(estimate().predictionOffset - baseline.predictionOffset, ns(6), "An isolated stall does not set the budget");
+  sub.scheduleChangedAt = slot + 90;
+  assert.deepEqual(estimate(), baseline, "Acquisitions in flight on a previous schedule cannot establish the new budget");
+  slot += 100;
+  for (let i = 0; i < 10; i++) publish(90);
+  assert.equal(estimate().predictionOffset - baseline.predictionOffset, ns(10), "A stalled stream can add at most one frame");
+  publish(8, -1);
+  assert.deepEqual(estimate(), baseline, "Historical represented times return to the acquisition-age policy");
+  publish(8, null);
+  assert.deepEqual(estimate(), baseline);
 });

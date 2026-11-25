@@ -9,7 +9,7 @@ import { BROWSER_CLOCK_PRECISION_NS, type ClockEstimate } from "./clock";
 type ReceivedPrediction = { packet: Packet; values: Value[]; arrivedAt: number; acquiredAtArrival: number; position: bigint };
 export type ReceivedBundle = ReceivedPrediction & { predictions: ReceivedPrediction[]; consumed?: ReceivedPrediction };
 export type Subscription = {
-  request: Request; generation: number; packet?: Packet; arrivedAt?: number; acquiredAtArrival?: number;
+  request: Request; generation: number; scheduleChangedAt?: number; packet?: Packet; arrivedAt?: number; acquiredAtArrival?: number;
   bundles: (ReceivedBundle | undefined)[]; version: number;
   counters: Map<number, bigint>; deltas: Map<number, bigint>;
   arrivals: number[]; packets: number; bytes: number;
@@ -88,9 +88,10 @@ export class Session {
     if (this.nextId > 0xffffffff) throw new Error("Subscription ids exhausted; reconnect");
     return this.nextId++;
   }
-  changeSchedule(id: number, timing: Timing) {
+  changeSchedule(id: number, timing: Timing, now = performance.now()) {
     this.client.command({ UpdateSchedule: { id, timing: peerTiming(timing) } });
     const sub = this.active.get(id)!;
+    sub.scheduleChangedAt = now;
     if (sub.request.interval !== timing.interval) sub.deliveryBaseline = new DeliveryBaseline();
     Object.assign(sub.request, { interval: timing.interval, phase: timing.phase, predictionOffset: timing.predictionOffset });
   }

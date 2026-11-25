@@ -308,11 +308,11 @@ export class Connection {
       if (!this.automatic.has(id) || this.session.stopping.has(id)
         || [...this.replacements].some(([pending, previous]) => previous === id && this.session.pending.has(pending))
         || now - (this.scheduleUpdates.get(id) ?? -Infinity) < SCHEDULE_UPDATE_INTERVAL_MS) continue;
-      const next = this.timing.schedule(schedule, now, renderToPhotonMs, this.session.clockEstimate(now), this.session.networkLatency(now), this.session.capabilities!.groups[group]);
+      const next = this.timing.schedule(schedule, now, renderToPhotonMs, this.session.clockEstimate(now), this.session.networkLatency(now), this.session.capabilities!.groups[group], sub);
       if (!next) continue;
       this.scheduleUpdates.set(id, now);
       if (!scheduleNeedsUpdate(schedule, next)) continue;
-      this.session.changeSchedule(id, next);
+      this.session.changeSchedule(id, next, now);
       if (!this.flush()) return;
     }
   }
