@@ -398,3 +398,59 @@ test("same-group subscriptions have independent timing ownership and targeted re
     c.unsubscribe(3); assert.equal(c.session.active.get(2), second);
   } finally { c.close(); Object.assign(globalThis, { RTCPeerConnection: original }); }
 });
+
+test("a newly admitted continuous-stream path delay can advance the schedule inside the ordinary update interval", context => {
+  const original = globalThis.RTCPeerConnection;
+  Object.assign(globalThis, { RTCPeerConnection: Peer });
+  let now = 1000;
+  context.mock.method(performance, "now", () => now);
+  const c = connection();
+  try {
+    c.publish(request, true);
+    receiveFixture(c.session, { tag: 5, id: 1 });
+    for (const sent of [800, 850, 900, 950]) {
+      c.session.requestProbe();
+      const probe = c.session.prepare(sent)!;
+      c.session.submitted(probe.token, true);
+      const response = Buffer.alloc(21);
+      response[0] = 11; response.set(probe.bytes.subarray(1), 1);
+      const serverTime = BigInt(sent) * 1_000_000n + 200_000n;
+      response.writeBigUInt64LE(serverTime, 5); response.writeBigUInt64LE(serverTime, 13);
+      c.session.unreliable(response, sent + 0.4);
+    }
+    setClock(c.session, { offset: 0n, delay: 400_000n, at: now });
+    timingFrames(c, now, 0);
+    const sub = c.session.active.get(1)!;
+    const initial = decodeSchedule(updates().at(-1)!);
+    const count = updates().length;
+    const emit = (i: number, delay: number) => {
+      const slot = sub.request.phase + BigInt(i) * sub.request.interval;
+      now = Number(slot) / 1e6 + delay;
+      setClock(c.session, { offset: 0n, delay: 400_000n, at: now });
+      const packet = Buffer.alloc(21 + 7 * 8);
+      packet[0] = 9; packet.writeUInt32LE(1, 1);
+      packet.writeBigUInt64LE(slot + 20_000n, 5); packet.writeBigUInt64LE(0xffffffffffffffffn, 13);
+      packet.writeDoubleLE(1, 21 + 6 * 8); // Identity pose, with no reported prediction target.
+      c.session.unreliable(packet, now);
+      c.frame(now, now, 0);
+    };
+    for (let i = 80; i <= 89; i++) emit(i, 0.4);
+    assert.equal(updates().length, count);
+    emit(90, 6);
+    assert.equal(updates().length, count);
+    for (let i = 91; i <= 96; i++) emit(i, 6);
+    assert.equal(updates().length, count, "Transient slow deliveries cannot change the applied lead");
+    emit(97, 6);
+    assert.equal(updates().length, count + 1);
+    const wireLead = decodeSchedule(updates().at(-1)!).delay;
+    assert.ok(wireLead > initial.delay);
+    assert.equal(sub.computeLeadNs, wireLead, "The applied plan stores its compute lead explicitly");
+    c.frame(now + 1, now + 1, 0);
+    assert.equal(updates().length, count + 1, "The same evidence cannot send a second update");
+    const path = c.session.deliveryLeadMs(1);
+    assert.ok(path !== undefined && path > 5);
+    c.session.changeSchedule(1, { ...sub.request, predictionOffset: 90_000_000n }, now);
+    assert.equal(c.session.deliveryLeadMs(1), path, "Retargeting values preserves the native delivery filter");
+    assert.equal(sub.computeLeadNs, undefined);
+  } finally { c.close(); Object.assign(globalThis, { RTCPeerConnection: original }); }
+});

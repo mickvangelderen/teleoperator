@@ -1,4 +1,5 @@
 import { Client } from "./wasm-client";
+import { publicationSlot } from "./publication-slot";
 import type { Capabilities as PeerCapabilities, Channel, ClientEvent, ReceivedBundle as PeerBundle, Request as PeerRequest, Value as PeerValue } from "./wasm-client";
 import { changedOnly, counterKind, publicationRate, width } from "./protocol";
 import type { Capabilities, Packet, Request, Timing, Value } from "./protocol";
@@ -13,6 +14,9 @@ export type Subscription = {
   bundles: (ReceivedBundle | undefined)[]; version: number;
   counters: Map<number, bigint>; deltas: Map<number, bigint>;
   arrivals: number[]; packets: number; bytes: number;
+  /** Planned publication-to-compute duration. Manual schedules have no browser compute deadline. */
+  computeLeadNs?: bigint;
+  deliveryObservations: { slot: bigint; acquired: bigint; arrivedAt: number; gridChangedAt?: number }[];
   deliveryBaseline: DeliveryBaseline;
   deliveryMs?: number;
 };
@@ -54,7 +58,7 @@ export class Session {
   phase: "selection" | "capabilities" | "ready" | "closed" = "selection";
   capabilities?: Capabilities;
   readonly active = new Map<number, Subscription>();
-  readonly pending = new Map<number, Request>();
+  readonly pending = new Map<number, Request & { computeLeadNs?: bigint }>();
   readonly stopping = new Set<number>();
   readonly outcomes = new Map<number, { status: "accepted" | "rejected" | "ended"; reason?: string }>();
   readonly revisions = new Map<number, { value: bigint; bits: number; timestamp: bigint; changedAt?: bigint }>();
@@ -73,10 +77,10 @@ export class Session {
     this.active.clear(); this.pending.clear(); this.stopping.clear(); this.outcomes.clear(); this.revisions.clear();
     this.clockObservations = []; this.consumptionTime = undefined;
   }
-  request(request: Request) {
+  request(request: Request, computeLeadNs?: bigint) {
     this.client.command({ Subscribe: peerRequest(request) });
     this.outcomes.delete(request.id);
-    this.pending.set(request.id, { ...request, bundles: request.bundles.map(b => b.map(s => ({ ...s }))) });
+    this.pending.set(request.id, { ...request, computeLeadNs, bundles: request.bundles.map(b => b.map(s => ({ ...s }))) });
   }
   stop(id: number) {
     if (!this.active.has(id)) throw new Error("No accepted subscription available to stop");
@@ -88,14 +92,24 @@ export class Session {
     if (this.nextId > 0xffffffff) throw new Error("Subscription ids exhausted; reconnect");
     return this.nextId++;
   }
-  changeSchedule(id: number, timing: Timing, now = performance.now()) {
+  changeSchedule(id: number, timing: Timing, now = performance.now(), computeLeadNs?: bigint) {
     this.client.command({ UpdateSchedule: { id, timing: peerTiming(timing) } });
     const sub = this.active.get(id)!;
-    sub.scheduleChangedAt = now;
+    if (sub.request.interval !== timing.interval || sub.request.phase !== timing.phase) {
+      sub.scheduleChangedAt = now;
+    }
+    sub.computeLeadNs = computeLeadNs;
     if (sub.request.interval !== timing.interval) sub.deliveryBaseline = new DeliveryBaseline();
     Object.assign(sub.request, { interval: timing.interval, phase: timing.phase, predictionOffset: timing.predictionOffset });
   }
   requestProbe() { this.client.command("Probe"); }
+  deliveryLeadMs(id: number) {
+    const value = this.client.deliveryLead(id);
+    return value === null ? undefined : ms(value);
+  }
+  missedDeliveryBudget(id: number, budgetNs: bigint, sinceMs: number) {
+    return budgetNs > 0n && this.client.missedDeliveryBudget(id, budgetNs, ns(sinceMs));
+  }
   nextSendSize() { return this.client.nextSendSize(); }
   prepare(now: number) { return this.client.prepare(ns(now)); }
   submitted(token: bigint, accepted: boolean) { this.client.submitted(token, accepted); }
@@ -199,9 +213,11 @@ export class Session {
       this.capacityBackoffMs = Number(event.AtCapacity.retry_after_ns) / 1e6;
       this.detail = "The operator is at capacity. Reconnect to start a new session.";
     } else if ("Accepted" in event) {
-      const { id } = event.Accepted, request = this.pending.get(id)!;
+      const { id } = event.Accepted;
+      const { computeLeadNs, ...request } = this.pending.get(id)!;
+      if (!changedOnly(request)) this.client.enableDeliveryLead(id);
       this.pending.delete(id); this.outcome(id, "accepted");
-      this.active.set(id, { request, bundles: request.bundles.map(() => undefined), version: 0, generation: this.nextGeneration++,
+      this.active.set(id, { request, computeLeadNs, deliveryObservations: [], bundles: request.bundles.map(() => undefined), version: 0, generation: this.nextGeneration++,
         counters: new Map(), deltas: new Map(), arrivals: [], packets: 0, bytes: 0, deliveryBaseline: new DeliveryBaseline() });
       this.detail = `Subscription ${id} accepted`;
     } else if ("Rejected" in event) {
@@ -219,6 +235,7 @@ export class Session {
       if (update === "OriginChanged") {
         for (const sub of this.active.values()) {
           sub.deliveryMs = undefined; sub.deliveryBaseline = new DeliveryBaseline();
+          sub.deliveryObservations = [];
           for (const b of sub.bundles) if (b) { b.predictions = []; b.consumed = undefined; }
         }
       }
@@ -274,6 +291,12 @@ export class Session {
     if (!sub.packet || packet.timestamp >= sub.packet.timestamp) sub.packet = packet;
     sub.arrivedAt = arrivedAt; sub.version++;
     if (newContinuous) {
+      const observations = sub.deliveryObservations;
+      while (observations.length && (observations.length >= 256 || observations[0].arrivedAt <= arrivedAt - 2000)) observations.shift();
+      // Attribute the first receipt on its own grid. Subsequent edits must
+      // neither reinterpret earlier observations nor erase measured path variation.
+      const slot = publicationSlot(packet.timestamp, sub.request, sub.bundles[0]!.previousAcquisition);
+      observations.push({ slot, acquired: packet.timestamp, arrivedAt, gridChangedAt: sub.scheduleChangedAt });
       const deliveredAt = consumerClock?.() ?? arrivedAt;
       const elapsed = this.elapsedSince(packet.timestamp, deliveredAt);
       sub.deliveryMs = elapsed !== undefined && elapsed >= 0 ? elapsed : undefined;

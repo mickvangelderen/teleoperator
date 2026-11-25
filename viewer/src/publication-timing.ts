@@ -8,24 +8,16 @@ const ns = (ms: number) => BigInt(Math.round(ms * 1e6));
 const modulo = (value: bigint, interval: bigint) => ((value % interval) + interval) % interval;
 export const SCHEDULE_UPDATE_INTERVAL_MS = 1000;
 
-// A source that returns the requested future target identifies the publication
-// slot directly. Historical poses and action-sync timestamps cannot identify it.
-function predictedTransit(
-  sub: Subscription, now: number, clock: ClockEstimate, validAfter: number,
-): number | undefined {
-  const predictions = sub.bundles[0]?.predictions;
-  if (!predictions || predictions.length < 8) return;
-  const { interval, phase, predictionOffset } = sub.request;
-  const afterUpdate = sub.scheduleChangedAt === undefined ? undefined
-    : ns(sub.scheduleChangedAt) + clock.offset + clock.delay;
+export type PlannedTiming = Timing & { computeLeadNs: bigint };
+
+// The Rust path filter estimates ordinary transport delay. Separately measure
+// its variation through complete receipt of each new continuous acquisition.
+function forwardPercentile(sub: Subscription, now: number, clock: ClockEstimate, validAfter: number) {
   const firstDelivery = new Map<bigint, number>();
-  for (const { packet, arrivedAt } of predictions) {
+  for (const { slot, acquired, arrivedAt, gridChangedAt } of sub.deliveryObservations) {
     if (arrivedAt < validAfter || arrivedAt > now || now - arrivedAt >= 2000) continue;
-    const target = packet.predictedFor;
-    if (target === null || target <= packet.timestamp || target < predictionOffset) continue;
-    if (afterUpdate !== undefined && packet.timestamp <= afterUpdate) continue;
-    const slot = target - predictionOffset;
-    if (slot % interval !== phase || firstDelivery.has(slot)) continue;
+    if (gridChangedAt !== undefined && acquired <= ns(gridChangedAt) + clock.offset + clock.delay) continue;
+    if (slot < 0n || firstDelivery.has(slot)) continue;
     const elapsed = ns(arrivedAt) + clock.offset - slot;
     if (elapsed >= 0n) firstDelivery.set(slot, Number(elapsed) / 1e6);
   }
@@ -68,11 +60,11 @@ export class PublicationTiming {
     this.processing = this.processing.filter(p => now - p.at < 2000).slice(-64);
   }
 
-  schedule(current: Timing, now: number, renderToPhotonMs: number, clock?: ClockEstimate, transitMs?: number, maxRate = Infinity, sub?: Subscription): Timing | undefined {
+  schedule(current: Timing, now: number, renderToPhotonMs: number, clock?: ClockEstimate, transitMs?: number, maxRate = Infinity, sub?: Subscription, pathMs?: number): PlannedTiming | undefined {
     if (!clock || clock.at < this.clockAfter || now < clock.at || now - clock.at > 3000 || clock.delay < 0n
       || this.lastFrame === undefined || now - this.lastFrame > 250 || this.intervals.length < 4
       || !Number.isFinite(renderToPhotonMs) || renderToPhotonMs < 0 || renderToPhotonMs > 1000) return;
-    let transit = transitMs ?? Number(clock.delay) / 2e6;
+    const transit = transitMs ?? Number(clock.delay) / 2e6;
     if (!Number.isFinite(transit) || transit < 0 || transit > 1000) return;
     const typical = median(this.intervals);
     // Average ordinary frame intervals to avoid treating rAF timestamp rounding
@@ -86,11 +78,14 @@ export class PublicationTiming {
     let interval = measuredInterval > minimumInterval ? measuredInterval : minimumInterval;
     const intervalError = interval > current.interval ? interval - current.interval : current.interval - interval;
     if (current.interval >= minimumInterval && intervalError <= current.interval / 1000n) interval = current.interval;
-    // A predicted pose misses its intended frame when the complete packet is
-    // late. Cover ordinary forward-path variation for streams that report their
-    // target. Limit the extra acquisition time to one render period during stalls.
-    const forward = sub && predictedTransit(sub, now, clock, this.clockAfter);
-    if (forward !== undefined) transit = Math.max(transit, Math.min(forward, transit + cadence));
+    const lastReceipt = sub?.deliveryObservations.at(-1)?.arrivedAt;
+    const hasRecentDelivery = lastReceipt !== undefined && lastReceipt >= this.clockAfter && now >= lastReceipt && now - lastReceipt < 2000;
+    const path = hasRecentDelivery ? pathMs ?? transit : transit;
+    if (!Number.isFinite(path) || path < 0 || path > 1000) return;
+    const forward = sub && forwardPercentile(sub, now, clock, this.clockAfter);
+    // Keep the path estimate and jitter allowance independent. One extra
+    // render period bounds how far a burst can advance subsequent acquisition.
+    const deliveryMargin = forward === undefined ? 0 : Math.min(cadence, Math.max(0, forward - path));
     const callbackDelay = median(this.callbackDelays);
     const frameJitter = median(this.intervals.map(i => Math.abs(i - cadence)));
     const costs = this.processing.filter(p => now - p.at < 2000).map(p => p.duration).sort((a, b) => a - b);
@@ -105,14 +100,17 @@ export class PublicationTiming {
     const arrivalMargin = measured
       ? resolution + earlyCallback + 2 * frameJitter
       : 2 + Math.min(50, 2 * frameJitter + Math.abs(transit - Number(clock.delay) / 2e6));
-    const lead = transit + receiveCost + arrivalMargin;
+    // The fixed startup margin already allows for delivery variation.
+    const margin = measured ? arrivalMargin + deliveryMargin : Math.max(arrivalMargin, deliveryMargin);
+    const computeLeadNs = ns(path) + ns(receiveCost) + ns(margin);
+    const lead = Number(computeLeadNs) / 1e6;
     // Choose an upcoming render far enough away for the reliable update to reach the server.
     const anchor = this.lastFrame + callbackDelay;
     const framesAhead = Math.max(1, Math.ceil((now + transit + 2 + lead - anchor) / cadence));
     const renderAt = anchor + framesAhead * cadence;
     const effect = ns(renderAt + renderToPhotonMs);
-    const schedule = consumptionSchedule(interval, effect, clock.offset, ns(transit), ns(receiveCost), ns(arrivalMargin + renderToPhotonMs));
-    if (schedule) return { interval: schedule.interval, phase: schedule.phase, predictionOffset: schedule.prediction_offset };
+    const schedule = consumptionSchedule(interval, effect, clock.offset, ns(path), ns(receiveCost), ns(margin) + ns(renderToPhotonMs));
+    if (schedule) return { interval: schedule.interval, phase: schedule.phase, predictionOffset: schedule.prediction_offset, computeLeadNs };
   }
 }
 

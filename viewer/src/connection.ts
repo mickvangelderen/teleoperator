@@ -306,13 +306,17 @@ export class Connection {
       const { id, group } = sub.request;
       const schedule = sub.request;
       if (!this.automatic.has(id) || this.session.stopping.has(id)
-        || [...this.replacements].some(([pending, previous]) => previous === id && this.session.pending.has(pending))
-        || now - (this.scheduleUpdates.get(id) ?? -Infinity) < SCHEDULE_UPDATE_INTERVAL_MS) continue;
-      const next = this.timing.schedule(schedule, now, renderToPhotonMs, this.session.clockEstimate(now), this.session.networkLatency(now), this.session.capabilities!.groups[group], sub);
-      if (!next) continue;
+        || [...this.replacements].some(([pending, previous]) => previous === id && this.session.pending.has(pending))) continue;
+      const checked = this.scheduleUpdates.get(id);
+      const early = checked !== undefined && now - checked < SCHEDULE_UPDATE_INTERVAL_MS;
+      if (early && (sub.computeLeadNs === undefined || !this.session.missedDeliveryBudget(id, sub.computeLeadNs, checked))) continue;
+      const pathMs = this.session.deliveryLeadMs(id);
+      const next = this.timing.schedule(schedule, now, renderToPhotonMs, this.session.clockEstimate(now),
+        this.session.networkLatency(now), this.session.capabilities!.groups[group], sub, pathMs);
+      if (!next || (early && (next.interval !== schedule.interval || next.computeLeadNs <= sub.computeLeadNs!))) continue;
       this.scheduleUpdates.set(id, now);
-      if (!scheduleNeedsUpdate(schedule, next)) continue;
-      this.session.changeSchedule(id, next, now);
+      if (sub.computeLeadNs !== undefined && !scheduleNeedsUpdate(schedule, next)) continue;
+      this.session.changeSchedule(id, next, now, next.computeLeadNs);
       if (!this.flush()) return;
     }
   }
@@ -329,10 +333,12 @@ export class Connection {
       if (previousId !== undefined && (!previous || previous.request.group !== request.group)) throw new Error("The subscription to replace is no longer active");
       if (previousId !== undefined && [...this.replacements].some(([id, old]) => old === previousId && this.session.pending.has(id))) throw new Error("A replacement is already pending for this subscription");
       const now = performance.now();
-      if (automaticTiming) request = { ...request, ...this.timing.schedule(request, now, this.renderToPhotonMs, this.session.clockEstimate(now), this.session.networkLatency(now), this.session.capabilities?.groups[request.group]) };
+      const plan = automaticTiming ? this.timing.schedule(request, now, this.renderToPhotonMs,
+        this.session.clockEstimate(now), this.session.networkLatency(now), this.session.capabilities?.groups[request.group]) : undefined;
+      if (plan) request = { ...request, interval: plan.interval, phase: plan.phase, predictionOffset: plan.predictionOffset };
       if (previous && previous.request.delivery === request.delivery && previous.request.sequenceNumberFormat === request.sequenceNumberFormat
         && JSON.stringify(previous.request.bundles) === JSON.stringify(request.bundles)) {
-        this.session.changeSchedule(previous.request.id, request);
+        this.session.changeSchedule(previous.request.id, request, now, plan?.computeLeadNs);
         if (!this.flush()) return { kind: "error", reason: this.state.detail };
         if (automaticTiming) this.automatic.add(previous.request.id); else this.automatic.delete(previous.request.id);
         this.scheduleUpdates.delete(previous.request.id);
@@ -340,7 +346,7 @@ export class Connection {
         return { kind: "timing", id: previous.request.id };
       }
       request = { ...request, id: this.session.allocateId() };
-      this.session.request(request);
+      this.session.request(request, plan?.computeLeadNs);
       if (automaticTiming) this.automatic.add(request.id);
       if (previous) this.replacements.set(request.id, previous.request.id);
     }

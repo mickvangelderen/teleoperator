@@ -128,7 +128,7 @@ test("a warm decode window replaces the startup allowances with measured frame a
     mod(cold.phase + cold.predictionOffset, cold.interval));
 });
 
-test("only confirmed target-grid predictions budget for the measured forward delivery path", () => {
+test("delivery timing uses distinct continuous acquisitions independently of represented times", () => {
   const session = new Session();
   session.receive({ tag: 2, version: 1 });
   session.receive({ tag: 3, capabilities: { groups: [100], skeletons: [], descriptors: [
@@ -154,24 +154,37 @@ test("only confirmed target-grid predictions budget for the measured forward del
     view.setBigUint64(12, targetOffset === null ? 0xffffffffffffffffn : clock.offset + ns(slot + targetOffset), true);
     session.tracking(bytes, slot + delay);
   }
-  for (let i = 0; i < 8; i++) publish(8, 2); // Genuine prediction, independent of the requested grid.
-  assert.deepEqual(estimate(), baseline);
-  for (let i = 0; i < 7; i++) publish(8);
+  for (const target of [3, 2, -1, null, 100, -15, null]) publish(8, target);
   for (let i = 1; i <= 5; i++) publish(8 + i, 3, false);
-  assert.deepEqual(estimate(), baseline, "Repeated deliveries of one target do not establish more slot observations");
-  publish(8);
-  assert.equal(estimate().predictionOffset - baseline.predictionOffset, ns(6));
-  assert.equal(mod(estimate().phase + estimate().predictionOffset, request.interval),
-    mod(baseline.phase + baseline.predictionOffset, request.interval), "The prediction still represents the same effect");
-  publish(90);
-  assert.equal(estimate().predictionOffset - baseline.predictionOffset, ns(6), "An isolated stall does not set the budget");
-  sub.scheduleChangedAt = slot + 90;
-  assert.deepEqual(estimate(), baseline, "Acquisitions in flight on a previous schedule cannot establish the new budget");
-  slot += 100;
-  for (let i = 0; i < 10; i++) publish(90);
-  assert.equal(estimate().predictionOffset - baseline.predictionOffset, ns(10), "A stalled stream can add at most one frame");
-  publish(8, -1);
-  assert.deepEqual(estimate(), baseline, "Historical represented times return to the acquisition-age policy");
+  assert.deepEqual(estimate(), baseline, "Repeated deliveries of an acquisition only count once");
   publish(8, null);
-  assert.deepEqual(estimate(), baseline);
+  const measured = estimate();
+  assert.equal(measured.computeLeadNs - baseline.computeLeadNs, ns(6));
+  assert.equal(mod(measured.phase + measured.predictionOffset, request.interval),
+    mod(baseline.phase + baseline.predictionOffset, request.interval));
+  const laterEffect = tracker.schedule(request, now, 50, clock, 2, 100, sub)!;
+  assert.equal(laterEffect.computeLeadNs, measured.computeLeadNs);
+  assert.equal(laterEffect.phase, measured.phase);
+  assert.equal(laterEffect.predictionOffset - measured.predictionOffset, ns(50));
+
+  const observations = sub.deliveryObservations;
+  session.changeSchedule(1, { ...request, predictionOffset: ns(80) }, now);
+  assert.equal(sub.deliveryObservations, observations);
+  assert.equal(estimate().computeLeadNs, measured.computeLeadNs);
+  for (const target of [-50, null, 180, 0]) {
+    publish(8, target);
+    assert.equal(estimate().computeLeadNs, measured.computeLeadNs);
+  }
+  publish(90, -40);
+  assert.equal(estimate().computeLeadNs, measured.computeLeadNs, "An isolated stall does not set the budget");
+  const nextGrid = { ...request, phase: ns(1) };
+  session.changeSchedule(1, nextGrid, slot + 90, ns(7));
+  assert.equal(sub.computeLeadNs, ns(7));
+  assert.equal(sub.deliveryObservations, observations);
+  assert.equal(estimate().computeLeadNs, measured.computeLeadNs, "Prior measurements retain their original publication grid");
+  slot += 101;
+  for (let i = 0; i < 10; i++) publish(90, null);
+  assert.equal(estimate().computeLeadNs - baseline.computeLeadNs, ns(10), "One period bounds the variation margin");
+  session.changeSchedule(1, nextGrid, now);
+  assert.equal(sub.computeLeadNs, undefined, "A manual schedule has no browser compute plan");
 });

@@ -75,9 +75,9 @@ export class Session extends ViewerSession {
   }
   takeAcknowledgments() { return acknowledgments(this); }
   override start() { super.start(); return submitted(this, 0); }
-  override request(request: Request) { super.request(request); return submitted(this, 0); }
+  override request(request: Request, computeLeadNs?: bigint) { super.request(request, computeLeadNs); return submitted(this, 0); }
   override stop(id: number) { super.stop(id); return submitted(this, 0); }
-  override changeSchedule(id: number, timing: Timing) { super.changeSchedule(id, timing); return submitted(this, 0); }
+  override changeSchedule(id: number, timing: Timing, now?: number, computeLeadNs?: bigint) { super.changeSchedule(id, timing, now, computeLeadNs); return submitted(this, 0); }
   requestClock(now: number) {
     if (this.phase !== "ready") return;
     this.requestProbe();
